@@ -52,7 +52,10 @@ class Suppression:
 
 
 def _normalize_path(value: str) -> str:
-    return value.replace("\\", "/").lstrip("./")
+    normalized = value.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized.lstrip("/")
 
 
 def find_config_path(start: Path | None = None) -> Path | None:
