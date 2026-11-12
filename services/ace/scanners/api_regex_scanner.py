@@ -1,6 +1,21 @@
 import re
 from typing import Any, Dict, List
 
+# Per-rule confidence (0..1). Precise patterns get a high value; heuristics
+# that intentionally trade false positives for coverage get a lower one so the
+# CLI can surface them as "likely false positives".
+DEFAULT_CONFIDENCE = 0.9
+CONFIDENCE_BY_RULE = {
+    "API-SEC-010": 0.75,
+    "API-SEC-012": 0.6,
+    "API-SEC-021": 0.95,
+    "API-SEC-025": 0.4,
+    "API-SEC-074": 0.5,
+    "API-SEC-081": 0.4,
+    "API-SEC-140": 0.3,
+    "API-SEC-141": 0.6,
+}
+
 
 class APIFindingsScanner:
     """Regex-based API security scanner with line numbers and snippets."""
@@ -29,7 +44,12 @@ class APIFindingsScanner:
             (r"find\s*\(\s*\{[^}]*\$\{", "API-SEC-014", "NoSQL query with string interpolation", "HIGH", "Use parameterized NoSQL queries to prevent injection."),
             # Command Injection
             (r"\beval\s*\(", "API-SEC-020", "Use of eval() is dangerous", "HIGH", "Avoid eval(). Use safe alternatives (OWASP A03)."),
-            (r"\bexec\s*\(", "API-SEC-021", "Use of exec() is dangerous", "HIGH", "Avoid exec() with untrusted input."),
+            # Only os/exec, not every method named Exec. Go's database/sql
+            # ``db.Exec(ctx, query, args...)`` is not shell execution.
+            (r"\bexec\.Command(?:Context)?\s*\(", "API-SEC-021", "os/exec command execution", "HIGH", "Pass an argument list; never interpolate untrusted input into a shell command."),
+            # SQL Exec/Query is only unsafe when the statement is built by
+            # concatenation or fmt.Sprintf; parameterized queries are fine.
+            (r"(?:\.(?:Exec|ExecContext|Query|QueryContext|QueryRow)|(?<![\w.])exec)\s*\([^)]*(?:\+|fmt\.Sprintf)", "API-SEC-021", "SQL query built with concatenation / fmt.Sprintf", "HIGH", "Use bound parameters ($1, ?) instead of building SQL with + or fmt.Sprintf."),
             (r"subprocess\.(?:call|Popen|run|check_output).*shell\s*=\s*True", "API-SEC-022", "subprocess with shell=True enables command injection", "CRITICAL", "Avoid shell=True or strictly sanitize inputs. Use args list."),
             (r"os\.system\s*\(", "API-SEC-023", "os.system() usage - command injection risk", "HIGH", "Use subprocess with shell=False and args list."),
             (r"child_process\.(?:exec|execSync)\s*\(", "API-SEC-024", "Node child_process.exec with potential shell injection", "HIGH", "Use spawn/execFile with args array, not shell string concatenation."),
@@ -108,6 +128,7 @@ class APIFindingsScanner:
                         "code_snippet": stripped[:200],
                         "recommendation": rec,
                         "source": "api-regex",
+                        "confidence": CONFIDENCE_BY_RULE.get(rule_id, DEFAULT_CONFIDENCE),
                     })
                     break
 
