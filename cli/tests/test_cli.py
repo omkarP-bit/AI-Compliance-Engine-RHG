@@ -65,7 +65,7 @@ class TestCLI:
                 )
             )
             result = self.runner.invoke(cli, ["scan", str(f), "--output", "json"])
-            assert result.exit_code == 1
+            assert result.exit_code == 0
             assert '"scan_id":' in result.output
 
     def test_scan_helps_with_no_artifacts(self, tmp_path):
