@@ -330,6 +330,81 @@ Never commit API keys or other secrets to the repository.
 
 ---
 
+## Getting started for new developers
+
+Install the CLI (use `-e` while developing it locally):
+
+```bash
+pip install ace-compliance
+# or: pip install -e ./cli
+```
+
+Run the setup check first. `ace doctor` verifies both service URLs, your API
+key, and `.ace.yml`, and prints a fix hint for anything that is wrong:
+
+```bash
+ace doctor --profile local
+```
+
+Scan infrastructure and backend source. The text report groups findings by
+rule, shows two examples per rule, and ends with copy-pasteable next steps:
+
+```bash
+ace scan ./k8s --profile local
+ace scan --backend --profile local
+ace scan --backend --min-severity high --group-by file
+```
+
+Open the one-screen dashboard when you want the whole picture at once:
+
+```bash
+ace dashboard --profile local
+ace dashboard --backend --profile local
+```
+
+Both commands accept `--output json` for scripts. JSON keeps every key the
+server returns (including the original `risk_score`) and adds `grade`,
+`risk_index`, `noise`, `suppressed`, and a per-finding `confidence`.
+
+### Suppressing a finding
+
+`ace ignore` writes a repo-local `.ace.yml`; `ace scan` counts suppressed
+findings in the summary but does not list them. Suppressions also do not count
+towards `--fail-on`.
+
+```bash
+ace ignore API-SEC-021 --file services/app/db.go --reason "parameterized query"
+ace ignore CIS-K8S-5.2.1 --reason "accepted for the batch job"
+```
+
+The file format is intentionally small:
+
+```yaml
+suppressions:
+  - rule_id: API-SEC-021
+    file: services/app/db.go   # optional; omit to suppress the rule repo-wide
+    reason: parameterized query
+```
+
+### CI gates
+
+`ace scan --fail-on` defaults to `never`, so interactive scans always exit 0.
+Pass the threshold explicitly in CI:
+
+```bash
+ace scan ./k8s --fail-on high
+ace scan --backend --fail-on critical
+```
+
+Need to understand a rule? `ace explain` prints why it fires, an example, the
+fix, and the suppression command:
+
+```bash
+ace explain API-SEC-021
+```
+
+---
+
 ## CLI Reference
 
 ### Setup and authentication
@@ -354,11 +429,28 @@ Never commit API keys or other secrets to the repository.
 | Command | Description |
 |---|---|
 | `ace scan <paths...>` | Scan artifacts for compliance violations |
+| `ace dashboard [paths...]` | One-screen Rich dashboard for a scan |
+| `ace explain <RULE_ID>` | Why a rule fires, an example, the fix, and suppression |
+| `ace ignore <RULE_ID>` | Add a suppression to `.ace.yml` |
 | `ace mutate <path>` | Generate RFC 6902 patches |
 | `ace scan-and-mutate <paths...>` | Scan artifacts and generate patches |
 | `ace submit <paths...>` | Execute the release-gating workflow |
 | `ace agent <paths...>` | Run the agentic remediation workflow |
 | `ace history` | View merged Git and ACE activity |
+
+#### Scan output and gating flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `--min-severity [info\|low\|medium\|high\|critical]` | `info` | Only display findings at or above this severity |
+| `--group-by [rule\|file\|severity]` | `rule` | Group the findings tree |
+| `--expand RULE_ID` | — | Show every occurrence of one rule |
+| `--fail-on [critical\|high\|medium\|low\|info\|never]` | `never` | Exit 1 when an unsuppressed finding meets the threshold |
+| `--no-color` | off | Disable color (also honours `NO_COLOR` and non-TTY output) |
+| `--api-min-severity` | — | Server-side filter (independent of the display filter) |
+
+> `--fail-on` changed its default from `HIGH` to `never` for interactive use.
+> CI pipelines must pass `--fail-on` explicitly to keep gating.
 
 #### Infra vs backend scans
 
@@ -377,6 +469,7 @@ Never commit API keys or other secrets to the repository.
 |---|---|
 | `ace health` | Check service health |
 | `ace config` | Display resolved configuration |
+| `ace doctor` | Check endpoints, API key, and `.ace.yml` |
 
 ### Global options
 
