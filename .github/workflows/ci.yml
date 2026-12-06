@@ -106,6 +106,13 @@ jobs:
           PYTHONPATH=${PYTHONPATH:-$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/services:$GITHUB_WORKSPACE/cli} python -m pytest cli/tests/ -v \
              --junitxml=junit-cli.xml
 
+      - name: Run Lambda handler tests
+        id: lambda_tests
+        continue-on-error: true
+        run: |
+          python -m pytest infra/aws_lambda/tests -v \
+            --junitxml=junit-lambda.xml
+
       - name: Install OPA
         run: |
           curl -L -o /tmp/opa \
@@ -131,17 +138,72 @@ jobs:
           path: coverage-ace.xml
 
       - name: Check test results
-        if: steps.ace_tests.outcome == 'failure' || steps.rhg_tests.outcome == 'failure' || steps.cli_tests.outcome == 'failure'
+        if: steps.ace_tests.outcome == 'failure' || steps.rhg_tests.outcome == 'failure' || steps.cli_tests.outcome == 'failure' || steps.lambda_tests.outcome == 'failure'
         run: |
           echo "Some test suites failed:"
           echo "  ACE:    ${{ steps.ace_tests.outcome }}"
           echo "  RHG:    ${{ steps.rhg_tests.outcome }}"
           echo "  CLI:    ${{ steps.cli_tests.outcome }}"
+          echo "  Lambda: ${{ steps.lambda_tests.outcome }}"
           exit 1
+
+  e2e:
+    name: Live end-to-end (OPA + ACE + RHG)
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            services/ace/requirements.txt
+            services/rhg/requirements.txt
+            cli/pyproject.toml
+
+      - name: Install ACE dependencies
+        run: pip install -r services/ace/requirements.txt
+
+      - name: Install RHG dependencies
+        run: pip install -r services/rhg/requirements.txt
+
+      - name: Install CLI
+        run: pip install -e cli/
+
+      - name: Install dev/test dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Set up PYTHONPATH
+        run: |
+          echo "PYTHONPATH=$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/services:$GITHUB_WORKSPACE/cli" >> $GITHUB_ENV
+
+      - name: Install OPA
+        run: |
+          curl -L -o /tmp/opa \
+            https://openpolicyagent.org/downloads/v0.63.0/opa_linux_amd64_static
+          sudo install -m 0755 /tmp/opa /usr/local/bin/opa
+          opa version
+
+      - name: Run live ACE -> RHG end-to-end tests
+        env:
+          ACE_E2E: "1"
+        run: |
+          python -m pytest services/rhg/tests/test_live_e2e.py -v \
+            --junitxml=junit-e2e.xml
+
+      - name: Upload end-to-end results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-results
+          path: junit-e2e.xml
 
   build:
     name: Build distribution packages
-    needs: test
+    needs: [test, e2e]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

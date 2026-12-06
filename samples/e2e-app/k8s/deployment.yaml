@@ -1,0 +1,35 @@
+# Repo-owned release fixture for the live ACE -> RHG end-to-end test.
+#
+# Every violation here is patchable by policies/cis-kubernetes, so the test can
+# assert that OPA-authored patches clear the manifest without an LLM inventing
+# a fix. Port 8080 and DATABASE_URL match samples/e2e-app/backend/main.py so the
+# compatibility check has a real backend profile to reason about.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: e2e-api
+  namespace: production
+  labels:
+    app: e2e-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: e2e-api
+  template:
+    metadata:
+      labels:
+        app: e2e-api
+    spec:
+      containers:
+        - name: api
+          image: e2e-api:1.0.0
+          securityContext:
+            privileged: true
+            runAsUser: 0
+            allowPrivilegeEscalation: true
+          ports:
+            - containerPort: 8080
+          env:
+            - name: DATABASE_URL
+              value: postgres://e2e-db/e2e

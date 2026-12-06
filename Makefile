@@ -15,7 +15,7 @@ IMAGE_REPO ?= ace-rhg
 IMAGE_TAG ?= 0.1.2
 HELM_ARGS ?=
 
-.PHONY: help install test test-ace test-rhg test-cli test-opa coverage \
+.PHONY: help install test test-ace test-rhg test-cli test-e2e test-opa coverage \
 	lint format scan build publish-test up down logs rebuild ps \
 	helm-lint helm-template helm-install helm-uninstall image-service \
 	image-lambda image-opa clean
@@ -44,6 +44,9 @@ test-rhg: ## Run the RHG test suite
 
 test-cli: ## Run the CLI test suite
 	python -m pytest $(CLI)/tests -q
+
+test-e2e: ## Run the live OPA + ACE + RHG end-to-end suite (needs opa on PATH)
+	ACE_E2E=1 python -m pytest $(RHG)/tests/test_live_e2e.py -q
 
 test-opa: ## Run the OPA policy unit tests
 	opa test $(POLICIES)/ -v
