@@ -300,6 +300,22 @@ async def _plan_remediation(state: AgentState, rem_agent) -> dict:
         ],
     }
 
+    if plan.get("already_cleared"):
+        # A previous finding's patch already removed this one from the artifact
+        # (or the caller submitted an already-fixed artifact). That is a
+        # resolution, not a skip: it must never block on severity.
+        return {
+            **update,
+            "resolved_findings": [
+                {
+                    **finding,
+                    "skipped": True,
+                    "already_cleared": True,
+                    "reason": plan.get("reason", ""),
+                }
+            ],
+        }
+
     escalate_reason = _escalation_reason(state, plan)
     if escalate_reason:
         return {**update, **_escalate(state, finding, escalate_reason)}

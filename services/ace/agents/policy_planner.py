@@ -95,6 +95,7 @@ class PolicyRemediationPlanner:
                     confidence=1.0,
                     review=False,
                     source="policy",
+                    already_cleared=True,
                 )
 
         # ``patchable`` missing, or policy patches were unavailable: let the
@@ -160,6 +161,7 @@ def _plan(
     patches: list[dict] | None = None,
     safety_notes: str = "",
     source: str = "policy",
+    already_cleared: bool = False,
 ) -> dict:
     return {
         "action": action,
@@ -169,4 +171,5 @@ def _plan(
         "proposed_patches": list(patches or []),
         "safety_notes": safety_notes,
         "source": source,
+        "already_cleared": already_cleared,
     }

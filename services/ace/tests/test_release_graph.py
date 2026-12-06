@@ -88,7 +88,7 @@ def _patched(out, index=0):
     return decode_content(out["patched_artifacts"][index]["content"])
 
 
-def _plan(patches, action="PATCH", confidence=0.95, review=False, reason="safe"):
+def _plan(patches, action="PATCH", confidence=0.95, review=False, reason="safe", already_cleared=False):
     return {
         "action": action,
         "reason": reason,
@@ -96,6 +96,7 @@ def _plan(patches, action="PATCH", confidence=0.95, review=False, reason="safe")
         "requires_human_review": review,
         "proposed_patches": patches,
         "safety_notes": "",
+        "already_cleared": already_cleared,
     }
 
 
@@ -258,6 +259,20 @@ class TestReleaseGraphEscalation:
         rem = StubRemediation([_plan([], action="SKIP", reason="needs redesign")])
         out = await run_release_loop(_graph(rem, StubVerification([PASS])), _state([FINDING_PRIVILEGED]))
         assert out["decision"] == GateDecision.BLOCK
+
+    async def test_already_cleared_high_finding_resolves_instead_of_blocking(self):
+        # A prior patch (or an already-fixed submission) removed the finding
+        # from the artifact. That must count as resolved, even at HIGH.
+        rem = StubRemediation(
+            [_plan([], action="SKIP", reason="already fixed", already_cleared=True)]
+        )
+        out = await run_release_loop(
+            _graph(rem, StubVerification([PASS])), _state([FINDING_PRIVILEGED])
+        )
+        assert out["decision"] == GateDecision.ALLOW
+        assert out["blocked_findings"] == []
+        assert out["resolved_findings"][0]["already_cleared"] is True
+        assert out["patched_artifacts"] == []
 
     async def test_non_blocking_skip_is_recorded_as_resolved(self):
         rem = StubRemediation([_plan([], action="SKIP", reason="accepted risk")])

@@ -149,6 +149,7 @@ class TestPolicyPlanner:
         out = await _plan(planner, artifact=_artifact())
 
         assert out["action"] == RemediationAction.SKIP
+        assert out["already_cleared"] is True
         assert llm.llm.complete.await_count == 0
 
     async def test_unhealthy_opa_does_not_claim_the_finding_was_cleared(self):
