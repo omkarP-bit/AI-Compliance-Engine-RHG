@@ -7,6 +7,7 @@ compatibility result cannot be overridden by a model.
 
 from ace.agents.context_agent import ContextAgent
 from ace.agents.graph import build_release_graph, recursion_config, run_release_loop
+from ace.agents.policy_planner import PolicyRemediationPlanner
 from ace.agents.remediation_agent import RemediationAgent
 from ace.agents.state import (
     AgentState,
@@ -25,6 +26,7 @@ __all__ = [
     "ContextAgent",
     "GateDecision",
     "NextAction",
+    "PolicyRemediationPlanner",
     "RemediationAction",
     "RemediationAgent",
     "VerificationAgent",

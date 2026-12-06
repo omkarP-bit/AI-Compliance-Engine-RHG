@@ -2,24 +2,32 @@
 
 Proposes only. Applying the mutation is :class:`~ace.mutator.patch_engine.PatchEngine`'s
 job, and no patch leaves this module.
+
+When the graph supplies the normalised artifact, the prompt is grounded in it
+and every model-authored patch is validated against its actual structure before
+it can reach ``PatchEngine``. OPA-authored patches never pass through here.
 """
 
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
+from ace.agents.json_utils import extract_json_object
+from ace.agents.patch_validation import validate_patches
+from ace.agents.redaction import redact_document
 from ace.agents.state import RemediationAction
 from ace.llm.base import LLMMessage
 from ace.llm.provider import get_provider
 
 SYSTEM_PROMPT = """You are a DevSecOps remediation engineer.
-Given a compliance finding and its context, propose a safe remediation strategy.
-You do NOT apply the mutation — you propose it. PatchEngine applies it.
+Given a compliance finding, its context and the normalised artifact, propose a
+safe remediation strategy. You do NOT apply the mutation — you propose it.
+PatchEngine applies it. OPA is the policy authority; do not invent policy.
 Return ONLY valid JSON — no markdown, no explanation outside the JSON."""
 
-_JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
+#: Keep the grounded artifact prompt bounded for very large manifests.
+_MAX_ARTIFACT_CHARS = 6000
 
 _ESCALATE_FALLBACK = {
     "action": RemediationAction.ESCALATE,
@@ -46,21 +54,31 @@ class RemediationAgent:
         context: dict,
         backend_scan: dict,
         retry_count: int = 0,
+        artifact: dict | None = None,
     ) -> dict:
         """Return a structured remediation plan for ``finding``.
+
+        ``artifact`` is the OPA-normalised document the finding's JSON Pointer
+        paths resolve against. When supplied, the model sees it (with secrets
+        redacted) and its patches are validated against it.
 
         Never raises: a failed or unparseable response escalates rather than
         silently proposing a half-formed patch.
         """
         messages = [
             LLMMessage(role="system", content=SYSTEM_PROMPT),
-            LLMMessage(role="user", content=self._build_prompt(finding, context, backend_scan, retry_count)),
+            LLMMessage(
+                role="user",
+                content=self._build_prompt(
+                    finding, context, backend_scan, retry_count, artifact
+                ),
+            ),
         ]
         try:
-            resp = await self.llm.complete(messages, max_tokens=768, temperature=0.15)
+            resp = await self.llm.complete(messages, max_tokens=1024, temperature=0.15)
         except Exception as exc:  # noqa: BLE001 - reasoning must never break the gate
             return {**_ESCALATE_FALLBACK, "reason": f"LLM unavailable: {exc}"}
-        return self._parse(resp.content)
+        return self._parse(resp.content, artifact)
 
     def _build_prompt(
         self,
@@ -68,6 +86,7 @@ class RemediationAgent:
         context: dict,
         backend_scan: dict,
         retry_count: int,
+        artifact: dict | None = None,
     ) -> str:
         retry_note = (
             f"\nPrevious attempt #{retry_count} failed. Propose a different safe remediation."
@@ -89,6 +108,7 @@ Port bindings:{backend_scan.get('port_bindings', [])}
 Env vars:     {backend_scan.get('env_vars_used', [])}
 Routes:       {backend_scan.get('routes', [])}
 {retry_note}
+{self._artifact_section(artifact)}
 
 Propose a remediation. Return JSON:
 {{
@@ -102,15 +122,30 @@ Propose a remediation. Return JSON:
   "safety_notes":         "any caveats the verification agent should check"
 }}"""
 
-    def _parse(self, content: str) -> dict:
-        match = _JSON_OBJECT_RE.search(content or "")
-        if not match:
-            return dict(_ESCALATE_FALLBACK)
-        try:
-            parsed = json.loads(match.group())
-        except json.JSONDecodeError:
-            return dict(_ESCALATE_FALLBACK)
-        if not isinstance(parsed, dict):
+    @staticmethod
+    def _artifact_section(artifact: dict | None) -> str:
+        if artifact is None:
+            return (
+                "Artifact document: not available. Do not guess its structure; "
+                "prefer ESCALATE over an invented path."
+            )
+
+        rendered = json.dumps(redact_document(artifact), indent=2, default=str)
+        if len(rendered) > _MAX_ARTIFACT_CHARS:
+            rendered = rendered[:_MAX_ARTIFACT_CHARS] + "\n... (truncated)"
+        return f"""Artifact under review (OPA-normalised, secret values redacted):
+{rendered}
+
+Patch rules:
+- Use JSON Pointer paths into the artifact above.
+- replace/remove may only target a path that already exists.
+- add may only create a field under an existing parent.
+- Do not invent new top-level fields or fabricate values (including image
+  digests). Use the smallest change that fixes this finding."""
+
+    def _parse(self, content: str, artifact: dict | None = None) -> dict:
+        parsed = extract_json_object(content)
+        if parsed is None:
             return dict(_ESCALATE_FALLBACK)
 
         action = str(parsed.get("action") or RemediationAction.ESCALATE).upper()
@@ -122,19 +157,38 @@ Propose a remediation. Return JSON:
             action = RemediationAction.ESCALATE
 
         patches = [p for p in (parsed.get("proposed_patches") or []) if isinstance(p, dict)]
+        rejected: list[dict] = []
+        if artifact is not None:
+            patches, rejected = validate_patches(artifact, patches)
+
+        reason = parsed.get("reason", "")
+        safety_notes = parsed.get("safety_notes", "")
+        if rejected:
+            rejected_paths = ", ".join(
+                str(p.get("path", "<no path>")) for p in rejected
+            )
+            safety_notes = (
+                f"{safety_notes} Rejected invalid patch paths: {rejected_paths}."
+            ).strip()
+
         if action == RemediationAction.PATCH and not patches:
-            # A PATCH with nothing to apply is not actionable — treat as escalate
-            # rather than committing a no-op and reporting success.
+            # A PATCH with nothing applicable is not actionable — treat as
+            # escalate rather than committing a no-op and reporting success.
             action = RemediationAction.ESCALATE
             parsed["requires_human_review"] = True
+            if rejected:
+                reason = (
+                    f"{reason} — the proposed patches do not resolve against the "
+                    "artifact and were rejected"
+                ).strip(" —")
 
         return {
             "action": action,
-            "reason": parsed.get("reason", ""),
+            "reason": reason,
             "confidence": _coerce_float(parsed.get("confidence"), 0.5),
             "requires_human_review": bool(parsed.get("requires_human_review", True)),
             "proposed_patches": patches,
-            "safety_notes": parsed.get("safety_notes", ""),
+            "safety_notes": safety_notes,
         }
 
 

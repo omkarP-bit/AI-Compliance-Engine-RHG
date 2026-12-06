@@ -173,6 +173,111 @@ class TestRemediationAgent:
         await agent.plan(FINDING, {}, {}, retry_count=0)
         assert "You do NOT apply the mutation" in agent.llm.complete.call_args[0][0][0].content
 
+    async def test_grounded_patch_path_is_accepted(self):
+        artifact = {"spec": {"containers": [{"securityContext": {"privileged": True}}]}}
+        agent = _agent(
+            RemediationAgent,
+            '{"action": "PATCH", "reason": "safe", "confidence": 0.95,'
+            ' "requires_human_review": false,'
+            ' "proposed_patches": [{"op": "replace",'
+            ' "path": "/spec/containers/0/securityContext/privileged", "value": false}]}',
+        )
+        out = await agent.plan(FINDING, {}, {}, artifact=artifact)
+        assert out["action"] == RemediationAction.PATCH
+        assert out["proposed_patches"]
+
+    async def test_bogus_pointer_is_rejected_instead_of_created(self):
+        # The model guessed ``/FROM`` for a normalised Dockerfile. PatchEngine's
+        # create-on-missing fallback would add a bogus key; validation must
+        # reject it and escalate rather than report a no-op fix.
+        dockerfile = {
+            "instructions": [{"instruction": "FROM", "args": "alpine:latest"}],
+            "metadata": {},
+        }
+        agent = _agent(
+            RemediationAgent,
+            '{"action": "PATCH", "reason": "pin image", "confidence": 0.99,'
+            ' "requires_human_review": false,'
+            ' "proposed_patches": [{"op": "replace", "path": "/FROM",'
+            ' "value": "alpine:3.20@sha256:deadbeef"}]}',
+        )
+        out = await agent.plan(FINDING, {}, {}, artifact=dockerfile)
+        assert out["action"] == RemediationAction.ESCALATE
+        assert out["proposed_patches"] == []
+        assert "/FROM" in out["safety_notes"]
+        assert out["requires_human_review"] is True
+
+    async def test_valid_dockerfile_instruction_path_is_accepted(self):
+        dockerfile = {
+            "instructions": [{"instruction": "FROM", "args": "alpine:latest"}],
+            "metadata": {},
+        }
+        agent = _agent(
+            RemediationAgent,
+            '{"action": "PATCH", "reason": "pin image", "confidence": 0.99,'
+            ' "requires_human_review": false,'
+            ' "proposed_patches": [{"op": "replace", "path": "/instructions/0/args",'
+            ' "value": "alpine:3.20"}]}',
+        )
+        out = await agent.plan(FINDING, {}, {}, artifact=dockerfile)
+        assert out["action"] == RemediationAction.PATCH
+        assert out["proposed_patches"][0]["path"] == "/instructions/0/args"
+
+    async def test_new_top_level_add_is_rejected(self):
+        artifact = {"spec": {"containers": []}}
+        agent = _agent(
+            RemediationAgent,
+            '{"action": "PATCH", "reason": "add", "confidence": 0.9,'
+            ' "requires_human_review": false,'
+            ' "proposed_patches": [{"op": "add", "path": "/newRoot", "value": true}]}',
+        )
+        out = await agent.plan(FINDING, {}, {}, artifact=artifact)
+        assert out["action"] == RemediationAction.ESCALATE
+        assert out["proposed_patches"] == []
+
+    async def test_prompt_is_grounded_in_the_artifact_and_redacts_secrets(self):
+        artifact = {
+            "instructions": [
+                {"instruction": "FROM", "args": "alpine:latest"},
+                {"instruction": "ENV", "args": "DB_PASSWORD=hunter2"},
+            ]
+        }
+        agent = _agent(RemediationAgent, '{"action": "ESCALATE"}')
+        await agent.plan(FINDING, {}, {}, artifact=artifact)
+        prompt = agent.llm.complete.call_args[0][0][1].content
+        assert '"instructions"' in prompt
+        assert "alpine:latest" in prompt
+        assert "hunter2" not in prompt
+        assert "REDACTED" in prompt
+
+
+class TestJSONExtraction:
+    def test_fenced_and_chatty_response(self):
+        from ace.agents.json_utils import extract_json_object
+
+        parsed = extract_json_object(
+            'Sure!\n```json\n{"a": 1, "b": {"c": 2}}\n```\nHope that helps.'
+        )
+        assert parsed == {"a": 1, "b": {"c": 2}}
+
+    def test_braces_inside_strings_do_not_confuse_the_scanner(self):
+        from ace.agents.json_utils import extract_json_object
+
+        parsed = extract_json_object('{"msg": "use {curly} braces", "ok": true}')
+        assert parsed == {"msg": "use {curly} braces", "ok": True}
+
+    def test_first_parseable_object_wins(self):
+        from ace.agents.json_utils import extract_json_object
+
+        parsed = extract_json_object('{"first": 1}\n{"second": 2}')
+        assert parsed == {"first": 1}
+
+    def test_invalid_braced_text_returns_none(self):
+        from ace.agents.json_utils import extract_json_object
+
+        assert extract_json_object("{not valid json,,,}") is None
+        assert extract_json_object("no JSON here") is None
+
 
 @pytest.mark.asyncio
 class TestVerificationAgent:

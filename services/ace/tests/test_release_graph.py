@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 from ace.agents.graph import build_release_graph, recursion_config, run_release_loop
+from ace.agents.policy_planner import PolicyRemediationPlanner
 from ace.agents.state import GateDecision, NextAction, Verdict, initial_state
 from ace.engine.artifact_codec import decode_content
 from ace.parsers.dockerfile import DockerfileParser
@@ -119,7 +120,7 @@ class StubRemediation:
         self.plans = list(plans)
         self.calls = []
 
-    async def plan(self, finding, context, backend_scan, retry_count=0):
+    async def plan(self, finding, context, backend_scan, retry_count=0, artifact=None):
         self.calls.append({"rule_id": finding.get("rule_id"), "retry_count": retry_count})
         return dict(self.plans[min(len(self.calls) - 1, len(self.plans) - 1)])
 
@@ -290,6 +291,56 @@ class TestReleaseGraphEscalation:
         )
         assert out["decision"] == GateDecision.BLOCK
         assert "decode" in out["escalation_reason"]
+
+    async def test_medium_escalation_continues_to_the_remaining_findings(self):
+        # A MEDIUM finding the planner could not handle must not stop the loop
+        # before the HIGH finding behind it is processed.
+        rem = StubRemediation(
+            [
+                _plan([], action="ESCALATE", reason="needs review"),
+                _plan(PRIVILEGED_PATCH),
+            ]
+        )
+        out = await run_release_loop(
+            _graph(rem, StubVerification([PASS])),
+            _state([FINDING_RUNAS, FINDING_PRIVILEGED]),
+        )
+
+        assert [c["rule_id"] for c in rem.calls] == ["CIS-K8S-5.2.8", "CIS-K8S-5.2.1"]
+        assert out["decision"] == GateDecision.PATCHED
+        assert out["blocked_findings"] == []
+        assert out["escalated"] is True
+        assert out["hard_failure"] is False
+
+    async def test_medium_missing_artifact_continues_to_the_remaining_findings(self):
+        missing = {**FINDING_RUNAS, "artifact": "nope.yaml"}
+        rem = StubRemediation([_plan(RUNAS_PATCH), _plan(PRIVILEGED_PATCH)])
+        out = await run_release_loop(
+            _graph(rem, StubVerification([PASS])),
+            _state([missing, FINDING_PRIVILEGED]),
+        )
+
+        assert [c["rule_id"] for c in rem.calls] == ["CIS-K8S-5.2.8", "CIS-K8S-5.2.1"]
+        assert out["decision"] == GateDecision.PATCHED
+        assert out["blocked_findings"] == []
+
+    async def test_incompatible_is_a_hard_stop_before_remaining_findings(self):
+        # 9999 is not among the backend's bindings, so compatibility fails. The
+        # INCOMPATIBLE verdict is a hard stop even for a MEDIUM finding.
+        bad_patch = [
+            {"op": "replace", "path": "/spec/containers/0/containerPort", "value": 9999}
+        ]
+        rem = StubRemediation([_plan(bad_patch), _plan(PRIVILEGED_PATCH)])
+        out = await run_release_loop(
+            _graph(rem, StubVerification([PASS])),
+            _state([FINDING_RUNAS, FINDING_PRIVILEGED]),
+        )
+
+        assert len(rem.calls) == 1
+        assert out["compatibility_result"] == "INCOMPATIBLE"
+        assert out["decision"] == GateDecision.BLOCK
+        assert out["hard_failure"] is True
+        assert out["escalated"] is True
 
 
 @pytest.mark.asyncio
@@ -584,6 +635,71 @@ class TestNonKubernetesArtifacts:
         patched = json.loads(_patched(out))
         assert patched["resource_changes"][0]["change"]["actions"] == ["delete"]
         assert patched["resource_changes"][0]["address"] == "aws_s3_bucket.b"
+
+
+@pytest.mark.asyncio
+class TestPolicyPlannerWiring:
+    """The real planner must drive the graph, not just its unit tests.
+
+    These pin the seam the agentic loop actually runs: the default planner is
+    constructed with the graph's OPA client, so a policy-authored patch flows
+    through ``PatchEngine`` without the model being consulted.
+    """
+
+    async def test_policy_patch_is_applied_without_consulting_the_model(self):
+        opa = _opa(findings=[])
+        opa.evaluate_patch = AsyncMock(return_value=list(PRIVILEGED_PATCH))
+
+        class _NeverLLM:
+            name = "never"
+
+            async def plan(self, **kwargs):
+                raise AssertionError("policy patchable findings must not ask the model")
+
+        planner = PolicyRemediationPlanner(opa_client=opa, llm_agent=_NeverLLM())
+        graph = build_release_graph(
+            agents={
+                "reasoning": StubContext(),
+                "plan_remediation": planner,
+                "verification": StubVerification([PASS]),
+            },
+            opa_client=opa,
+        )
+
+        out = await run_release_loop(graph, _state([FINDING_PRIVILEGED]))
+
+        assert out["decision"] == GateDecision.PATCHED
+        assert out["patches_applied"] == PRIVILEGED_PATCH
+        assert yaml.safe_load(_patched(out))["spec"]["containers"][0]["securityContext"][
+            "privileged"
+        ] is False
+
+    async def test_non_patchable_finding_is_not_mutated_or_model_planned(self):
+        opa = _opa(findings=[])
+        opa.evaluate_patch = AsyncMock(return_value=list(PRIVILEGED_PATCH))
+
+        class _NeverLLM:
+            name = "never"
+
+            async def plan(self, **kwargs):
+                raise AssertionError("non-patchable findings must not ask the model")
+
+        planner = PolicyRemediationPlanner(opa_client=opa, llm_agent=_NeverLLM())
+        graph = build_release_graph(
+            agents={
+                "reasoning": StubContext(),
+                "plan_remediation": planner,
+                "verification": StubVerification([PASS]),
+            },
+            opa_client=opa,
+        )
+
+        finding = {**FINDING_RUNAS, "patchable": False}
+        out = await run_release_loop(graph, _state([finding]))
+
+        assert out["decision"] == GateDecision.ALLOW
+        assert out["patches_applied"] == []
+        assert out["audit_trail"][-1]["step"] == "gate"
 
 
 class TestRecursionConfig:

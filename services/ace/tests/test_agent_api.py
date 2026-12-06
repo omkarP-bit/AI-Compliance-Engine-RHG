@@ -68,7 +68,7 @@ class _Remediation:
         self.plans = list(plans)
         self.calls = []
 
-    async def plan(self, finding, context, backend_scan, retry_count=0):
+    async def plan(self, finding, context, backend_scan, retry_count=0, artifact=None):
         self.calls.append(finding.get("rule_id"))
         return dict(self.plans[min(len(self.calls) - 1, len(self.plans) - 1)])
 

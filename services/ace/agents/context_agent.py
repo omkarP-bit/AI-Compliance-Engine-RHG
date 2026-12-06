@@ -6,10 +6,9 @@ the sole policy authority and the verification agent owns every routing call.
 
 from __future__ import annotations
 
-import json
-import re
 from typing import Any
 
+from ace.agents.json_utils import extract_json_object
 from ace.llm.base import LLMMessage
 from ace.llm.provider import get_provider
 
@@ -17,8 +16,6 @@ SYSTEM_PROMPT = """You are a senior DevSecOps engineer reviewing a CI/CD complia
 Your role is to understand the release context and explain the finding clearly.
 You must NOT invent new security policy. OPA is the policy authority.
 Return ONLY valid JSON — no markdown, no preamble."""
-
-_JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 
 
 class ContextAgent:
@@ -69,20 +66,20 @@ Answer these questions in JSON:
 }}"""
 
     def _parse(self, content: str, finding: dict) -> dict:
-        match = _JSON_OBJECT_RE.search(content or "")
-        if match:
-            try:
-                parsed = json.loads(match.group())
-            except json.JSONDecodeError:
-                return self._fallback(finding, reason="context agent returned malformed JSON")
-            if isinstance(parsed, dict):
-                return {
-                    "what_is_deployed": parsed.get("what_is_deployed", ""),
-                    "why_violation_matters": parsed.get("why_violation_matters", ""),
-                    "affected_components": parsed.get("affected_components") or [],
-                    "context_risk_note": parsed.get("context_risk_note", ""),
-                }
-        return self._fallback(finding, reason="context agent returned no JSON object")
+        parsed = extract_json_object(content)
+        if parsed is None:
+            reason = (
+                "context agent returned malformed JSON"
+                if "{" in (content or "")
+                else "context agent returned no JSON object"
+            )
+            return self._fallback(finding, reason=reason)
+        return {
+            "what_is_deployed": parsed.get("what_is_deployed", ""),
+            "why_violation_matters": parsed.get("why_violation_matters", ""),
+            "affected_components": parsed.get("affected_components") or [],
+            "context_risk_note": parsed.get("context_risk_note", ""),
+        }
 
     @staticmethod
     def _fallback(finding: dict, reason: str) -> dict:

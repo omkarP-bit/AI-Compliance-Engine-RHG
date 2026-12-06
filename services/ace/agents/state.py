@@ -67,9 +67,7 @@ class GateDecision(str):
     BLOCK = "BLOCK"
 
 
-#: Findings the agentic loop will not attempt to mutate on its own.
-NON_PATCHABLE_SEVERITIES = frozenset({"CRITICAL"})
-
+#: Defaults for the release loop's retry, confidence, and blocking policies.
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_CONFIDENCE_THRESHOLD = 0.85
 DEFAULT_BLOCK_ON_SEVERITY = "HIGH"
@@ -108,6 +106,8 @@ class AgentState(TypedDict, total=False):
     agent_next_action: str
     retry_count: int
     escalated: bool
+    finding_escalated: bool
+    hard_failure: bool
     escalation_reason: str
     last_rescan_findings: list[dict]
 
@@ -193,6 +193,8 @@ def initial_state(
         agent_next_action="",
         retry_count=0,
         escalated=False,
+        finding_escalated=False,
+        hard_failure=False,
         escalation_reason="",
         last_rescan_findings=[],
         audit_trail=[],

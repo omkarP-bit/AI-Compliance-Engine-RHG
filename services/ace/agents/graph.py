@@ -35,7 +35,7 @@ from typing import Any
 from langgraph.graph import END, StateGraph
 
 from ace.agents.context_agent import ContextAgent
-from ace.agents.remediation_agent import RemediationAgent
+from ace.agents.policy_planner import PolicyRemediationPlanner
 from ace.agents.state import (
     AgentState,
     GateDecision,
@@ -88,10 +88,12 @@ def build_release_graph(
         checkpointer: Optional LangGraph checkpointer for durable runs.
     """
     overrides = agents or {}
-    ctx_agent = overrides.get("reasoning") or ContextAgent(provider)
-    rem_agent = overrides.get("plan_remediation") or RemediationAgent(provider)
-    verif_agent = overrides.get("verification") or VerificationAgent(provider)
     opa = opa_client or OPAClient(opa_url=os.environ.get("OPA_URL", "http://localhost:8181"))
+    ctx_agent = overrides.get("reasoning") or ContextAgent(provider)
+    rem_agent = overrides.get("plan_remediation") or PolicyRemediationPlanner(
+        provider, opa_client=opa
+    )
+    verif_agent = overrides.get("verification") or VerificationAgent(provider)
     patcher = patch_engine or PatchEngine
 
     graph = StateGraph(AgentState)
@@ -258,11 +260,13 @@ async def _reasoning(state: AgentState, ctx_agent) -> dict:
 
 async def _plan_remediation(state: AgentState, rem_agent) -> dict:
     finding = state.get("finding") or {}
+    artifact = _current_source(state, finding.get("artifact") or "") if finding.get("artifact") else None
     plan = await rem_agent.plan(
         finding=finding,
         context=state.get("context_summary") or {},
         backend_scan=state.get("backend_scan") or {},
         retry_count=int(state.get("retry_count") or 0),
+        artifact=artifact,
     )
     action = plan.get("action", RemediationAction.ESCALATE)
     await _emit(
@@ -275,6 +279,7 @@ async def _plan_remediation(state: AgentState, rem_agent) -> dict:
             "action": action,
             "confidence": plan.get("confidence"),
             "requires_review": plan.get("requires_human_review"),
+            "source": plan.get("source"),
         },
     )
 
@@ -290,13 +295,14 @@ async def _plan_remediation(state: AgentState, rem_agent) -> dict:
                 "action": action,
                 "confidence": plan.get("confidence"),
                 "reason": plan.get("reason", ""),
+                "source": plan.get("source"),
             }
         ],
     }
 
     escalate_reason = _escalation_reason(state, plan)
     if escalate_reason:
-        return {**update, **_escalate(state, finding, escalate_reason, blocked=True)}
+        return {**update, **_escalate(state, finding, escalate_reason)}
 
     if action == RemediationAction.SKIP:
         # Agent consciously declined to patch. That is only a block if the
@@ -455,7 +461,7 @@ async def _compatibility_check(state: AgentState) -> dict:
 
 
 async def _verification(state: AgentState, verif_agent, opa, finding: dict) -> dict:
-    if state.get("escalated"):
+    if state.get("finding_escalated"):
         return {"current_state": S.VERIFICATION, "verification_result": "SKIPPED"}
 
     rescan_findings, rescan_error = await _rescan(state, finding, opa)
@@ -508,11 +514,19 @@ async def _verification(state: AgentState, verif_agent, opa, finding: dict) -> d
     if rescan_error:
         # The verifier's verdict was reached without evidence — it must not be
         # recorded as a PASS, or a caller reading the state sees a clean run.
+        # A policy engine that cannot answer is a hard failure: unlike a bad
+        # model plan, it cannot be retried or deferred.
         return {
             **update,
             "verification_result": Verdict.FAIL,
             "verification_diagnosis": f"OPA re-scan failed: {rescan_error}",
-            **_escalate(state, finding, f"OPA re-scan failed: {rescan_error}", blocked=True),
+            **_escalate(
+                state,
+                finding,
+                f"OPA re-scan failed: {rescan_error}",
+                blocked=True,
+                hard=True,
+            ),
         }
 
     if next_action == NextAction.RETRY:
@@ -523,7 +537,11 @@ async def _verification(state: AgentState, verif_agent, opa, finding: dict) -> d
                 evaluation.get("escalation_reason")
                 or "verification proposed a retry that is not safe or no retries remain"
             )
-            return {**update, **_escalate(state, finding, reason, blocked=True)}
+            return {
+                **update,
+                "agent_next_action": NextAction.NEXT_FINDING,
+                **_escalate(state, finding, reason),
+            }
         return {**update, "retry_count": int(state.get("retry_count") or 0) + 1}
 
     if next_action == NextAction.ESCALATE:
@@ -536,14 +554,25 @@ async def _verification(state: AgentState, verif_agent, opa, finding: dict) -> d
                 else "verification escalated to human review"
             )
         )
-        return {**update, **_escalate(state, finding, reason, blocked=True)}
+        return {
+            **update,
+            **_escalate(
+                state,
+                finding,
+                reason,
+                hard=state.get("compatibility_result") == Verdict.INCOMPATIBLE,
+            ),
+        }
 
     if evaluation.get("verdict") == Verdict.PASS:
         return {**update, "resolved_findings": [{**finding, "verdict": Verdict.PASS}]}
 
     # GATE on a FAIL verdict without escalating: the patch did not clear the
-    # finding, so it counts as unresolved and the gate decides its severity.
-    return {**update, "blocked_findings": [_blocked_entry(state, finding, evaluation.get("diagnosis", ""))]}
+    # finding, so it counts as unresolved. Like every other soft failure it is
+    # only blocked when its severity meets the gate threshold.
+    if should_block(finding.get("severity", "LOW"), state.get("block_on_severity", "HIGH")):
+        return {**update, "blocked_findings": [_blocked_entry(state, finding, evaluation.get("diagnosis", ""))]}
+    return update
 
 
 def _next_finding(state: AgentState) -> dict:
@@ -568,6 +597,7 @@ def _next_finding(state: AgentState) -> dict:
         "verification_diagnosis": "",
         "agent_next_action": "",
         "retry_count": 0,
+        "finding_escalated": False,
         "audit_trail": [
             {
                 "step": "next_finding",
@@ -580,7 +610,10 @@ def _next_finding(state: AgentState) -> dict:
 
 
 def _gate(state: AgentState) -> dict:
-    if state.get("escalated") or state.get("blocked_findings"):
+    # ``escalated`` is sticky for the response, but only a threshold severity
+    # that was recorded as blocked, or a hard failure, stops the release. A
+    # soft escalation on a MEDIUM finding must not hide later HIGH findings.
+    if state.get("hard_failure") or state.get("blocked_findings"):
         decision = GateDecision.BLOCK
     elif state.get("patches_applied") or state.get("patched_artifacts"):
         decision = GateDecision.PATCHED
@@ -598,6 +631,7 @@ def _gate(state: AgentState) -> dict:
                 "mutations_applied": len(state.get("patches_applied") or []),
                 "blocked": len(state.get("blocked_findings") or []),
                 "escalated": bool(state.get("escalated")),
+                "hard_failure": bool(state.get("hard_failure")),
             }
         ],
     }
@@ -609,9 +643,14 @@ def _gate(state: AgentState) -> dict:
 
 
 def _route_after_plan(state: AgentState) -> str:
-    """Escalation blocks; a SKIP moves on; only a real PATCH mutates."""
-    if state.get("escalated"):
+    """Hard failures stop; soft escalations continue; only a PATCH mutates."""
+    if state.get("hard_failure"):
         return GateDecision.BLOCK
+    if state.get("finding_escalated"):
+        # A soft escalation (e.g. a MEDIUM finding the model could not plan)
+        # must not abandon the remaining findings. The gate sees whatever was
+        # recorded as blocked at the end of the run.
+        return NextAction.NEXT_FINDING
     action = (state.get("remediation_plan") or {}).get("action")
     if action == RemediationAction.SKIP:
         # Routing a SKIP through ``mutating`` would apply an empty patch list
@@ -621,7 +660,7 @@ def _route_after_plan(state: AgentState) -> str:
 
 
 def _route_after_verification(state: AgentState) -> str:
-    if state.get("escalated"):
+    if state.get("hard_failure"):
         return GateDecision.BLOCK
     action = state.get("agent_next_action") or NextAction.NEXT_FINDING
     if action == NextAction.RETRY:
@@ -650,18 +689,36 @@ def _escalate(
     state: AgentState,
     finding: dict,
     reason: str,
-    blocked: bool = True,
+    blocked: bool | None = None,
+    hard: bool = False,
     state_update: dict | None = None,
 ) -> dict:
+    """Record an escalation.
+
+    ``blocked`` defaults to the finding's severity relative to
+    ``block_on_severity``. A hard failure is always blocked and stops the run
+    immediately; a soft escalation on a below-threshold finding is recorded but
+    lets the graph continue to the next finding.
+    """
+    if blocked is None:
+        blocked = hard or should_block(
+            finding.get("severity", "LOW"), state.get("block_on_severity", "HIGH")
+        )
+
     update: dict[str, Any] = {
         "escalated": True,
+        "finding_escalated": True,
         "escalation_reason": reason,
+        "hard_failure": bool(state.get("hard_failure")) or hard,
         "audit_trail": [
             {
                 "step": "agent_escalated",
                 "state": state.get("current_state"),
                 "rule_id": finding.get("rule_id"),
+                "severity": finding.get("severity"),
                 "reason": reason,
+                "hard": hard,
+                "blocked": blocked,
             }
         ],
     }

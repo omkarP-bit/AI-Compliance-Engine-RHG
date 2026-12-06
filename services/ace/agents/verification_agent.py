@@ -8,8 +8,8 @@ to escalation. Agent confidence is not a licence to ignore application safety.
 from __future__ import annotations
 
 import json
-import re
 
+from ace.agents.json_utils import extract_json_object
 from ace.agents.state import NextAction, Verdict
 from ace.llm.base import LLMMessage
 from ace.llm.provider import get_provider
@@ -18,8 +18,6 @@ SYSTEM_PROMPT = """You are a release verification engineer.
 Given the result of an artifact mutation, OPA re-scan, and compatibility check,
 determine whether the remediation succeeded and what to do next.
 Return ONLY valid JSON."""
-
-_JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 
 ESCALATE_FALLBACK = {
     "verdict": Verdict.FAIL,
@@ -112,14 +110,8 @@ Determine next action. Return JSON:
 }}"""
 
     def _parse(self, content: str) -> dict:
-        match = _JSON_OBJECT_RE.search(content or "")
-        if not match:
-            return dict(ESCALATE_FALLBACK)
-        try:
-            parsed = json.loads(match.group())
-        except json.JSONDecodeError:
-            return dict(ESCALATE_FALLBACK)
-        if not isinstance(parsed, dict):
+        parsed = extract_json_object(content)
+        if parsed is None:
             return dict(ESCALATE_FALLBACK)
 
         verdict = str(parsed.get("verdict") or Verdict.FAIL).upper()
