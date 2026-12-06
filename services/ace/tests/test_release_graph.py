@@ -72,6 +72,29 @@ RUNAS_PATCH = [
     {"op": "replace", "path": "/spec/containers/0/securityContext/runAsNonRoot", "value": True}
 ]
 
+COMPOSE_YAML = """
+version: "3.8"
+services:
+  web:
+    image: nginx:1.25
+    ports:
+      - "8080:80"
+    environment:
+      DB_PASSWORD: admin123
+"""
+
+FINDING_COMPOSE = {
+    "rule_id": "DC-7",
+    "severity": "MEDIUM",
+    "message": "Service exposes port on all interfaces",
+    "artifact": "docker-compose.yml",
+    "patchable": True,
+}
+
+COMPOSE_PATCH = [
+    {"op": "replace", "path": "/services/0/ports/0", "value": "127.0.0.1:8080:80"}
+]
+
 PASS = {"verdict": Verdict.PASS, "next_action": NextAction.GATE, "diagnosis": "fixed", "retry_safe": False}
 
 
@@ -215,6 +238,28 @@ class TestReleaseGraphRouting:
         assert security["runAsNonRoot"] is True
         # One entry per artifact, not one per finding.
         assert len(out["patched_artifacts"]) == 1
+
+    async def test_patched_docker_compose_artifact_can_be_rescanned(self):
+        # Verification decodes the *patched* compose artifact. That body is the
+        # normalised document (services is a list), so the parser must not try
+        # to re-normalise it as a raw compose mapping.
+        artifacts = [
+            {
+                "type": "docker_compose",
+                "name": "docker-compose.yml",
+                "content": _b64(COMPOSE_YAML),
+            }
+        ]
+        rem = StubRemediation([_plan(COMPOSE_PATCH)])
+        out = await run_release_loop(
+            _graph(rem, StubVerification([PASS])),
+            _state([FINDING_COMPOSE], artifacts=artifacts),
+        )
+
+        assert out["decision"] == GateDecision.PATCHED
+        assert out["verification_result"] == Verdict.PASS
+        patched = decode_content(out["patched_artifacts"][0]["content"])
+        assert "127.0.0.1:8080:80" in patched
 
     async def test_per_finding_state_is_reset_between_findings(self):
         rem = StubRemediation([_plan(PRIVILEGED_PATCH), _plan(RUNAS_PATCH)])

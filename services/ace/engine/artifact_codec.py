@@ -57,7 +57,19 @@ def decode_artifact(artifact: dict) -> dict:
 
     parser = next((p for p in PARSERS if p.supports(name)), None)
     if parser is not None:
-        return parser.parse(content, name).raw
+        try:
+            return parser.parse(content, name).raw
+        except ArtifactDecodeError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a parser bug must not crash the loop
+            # Callers (the remediation graph, the policy planner) only handle
+            # ArtifactDecodeError. Normalise every parser failure into that type
+            # so a malformed or already-normalised body degrades to an
+            # escalation instead of a 500 from the release endpoint.
+            raise ArtifactDecodeError(
+                f"could not parse '{name}' with {type(parser).__name__}: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
 
     return _decode_structural(content)
 

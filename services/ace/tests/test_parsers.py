@@ -1,3 +1,11 @@
+import pytest
+
+from ace.engine.artifact_codec import (
+    ArtifactDecodeError,
+    decode_artifact,
+    decode_content,
+    encode_content,
+)
 from ace.parsers.docker_compose import DockerComposeParser
 from ace.parsers.dockerfile import DockerfileParser
 from ace.parsers.github_actions import GitHubActionsParser
@@ -592,3 +600,40 @@ class TestDockerComposeParser:
         web = next(s for s in artifact.raw["services"] if s["name"] == "web")
         assert len(web["volumes"]) == 0
         assert web["user"] == "1000"
+
+    def test_normalized_compose_round_trips_through_the_ace_codec(self):
+        # Patched artifacts are encoded from the normalised document, where
+        # ``services`` is a list. The parser must accept that shape again so a
+        # re-scan (``/ace/agent`` verification, ``/rhg/submit`` post-scan)
+        # evaluates the patched values instead of crashing on ``.items()``.
+        artifact = self.parser.parse(VULN_DOCKER_COMPOSE, "docker-compose.yml")
+        encoded = encode_content(artifact.raw, "docker_compose")
+        decoded = decode_artifact(
+            {"type": "docker_compose", "name": "docker-compose.yml", "content": encoded}
+        )
+        assert decoded == artifact.raw
+        reparsed = self.parser.parse(decode_content(encoded), "docker-compose.yml")
+        assert reparsed.raw == artifact.raw
+        assert reparsed.metadata["service_count"] == len(artifact.raw["services"])
+
+    def test_decode_artifact_turns_parser_failures_into_decode_errors(self, monkeypatch):
+        # The graph only handles ArtifactDecodeError. An unexpected parser bug
+        # must be wrapped so verification escalates instead of returning 500.
+        import ace.engine.artifact_codec as codec
+
+        class ExplodingParser:
+            def supports(self, _filename):
+                return True
+
+            def parse(self, _content, _name):
+                raise AttributeError("'list' object has no attribute 'items'")
+
+        monkeypatch.setattr(codec, "PARSERS", [ExplodingParser()])
+        with pytest.raises(ArtifactDecodeError, match="ExplodingParser"):
+            decode_artifact(
+                {
+                    "type": "docker_compose",
+                    "name": "docker-compose.yml",
+                    "content": encode_content({"services": []}, "docker_compose"),
+                }
+            )

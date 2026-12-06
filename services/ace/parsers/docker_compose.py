@@ -22,6 +22,29 @@ class DockerComposeParser(BaseParser):
     def parse(self, content: str, name: str) -> NormalizedArtifact:
         raw = yaml.safe_load(content) or {}
         services_raw = raw.get("services", {})
+
+        # ACE encodes a patched artifact from its *normalised* document, where
+        # ``services`` is a list. Re-normalising that would crash (it is not the
+        # raw compose mapping) and would also lose the patched values, so treat
+        # an already-normalised body as authoritative.
+        if isinstance(services_raw, list):
+            service_names = [
+                str(service.get("name", ""))
+                for service in services_raw
+                if isinstance(service, dict)
+            ]
+            return NormalizedArtifact(
+                artifact_type="docker_compose",
+                name=name,
+                raw=raw,
+                metadata={
+                    "service_names": service_names,
+                    "service_count": len(services_raw),
+                },
+            )
+
+        if not isinstance(services_raw, dict):
+            services_raw = {}
         services = [self._normalize_service(svc_name, svc) for svc_name, svc in services_raw.items()]
         return NormalizedArtifact(
             artifact_type="docker_compose",
