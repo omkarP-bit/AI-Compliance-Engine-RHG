@@ -261,6 +261,24 @@ class TestNotifyMutationAPI:
                 assert data["channels"]["slack"] is True
 
     @pytest.mark.asyncio
+    async def test_notify_mutation_reports_false_when_no_channel_delivers(self):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with patch("ace.api.routes.notifier.notify", new_callable=AsyncMock,
+                       return_value={"slack": False, "email": False}):
+                resp = await client.post("/ace/notify-mutation", json={
+                    "pipeline_id": "pipe-notify-3",
+                    "repo": "org/svc",
+                    "environment": "production",
+                    "finding": {"rule_id": "CIS-K8S-5.2.1", "severity": "HIGH",
+                                "artifact": "deploy.yaml"},
+                    "patches": [{"op": "replace", "path": "/x", "value": False}],
+                })
+                assert resp.status_code == 200
+                data = resp.json()
+                assert data["notified"] is False
+                assert data["channels"] == {"slack": False, "email": False}
+
+    @pytest.mark.asyncio
     async def test_notify_mutation_skips_below_threshold(self):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             with patch("ace.api.routes.notifier.notify", new_callable=AsyncMock, return_value={}):

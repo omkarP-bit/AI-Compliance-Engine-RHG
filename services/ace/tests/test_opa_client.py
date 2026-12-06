@@ -66,3 +66,28 @@ class TestOPAClient:
         with patch.object(client._client, "get", new_callable=AsyncMock) as mock_get:
             mock_get.side_effect = httpx.ConnectError("Failed to connect")
             assert await client.health() is False
+
+    async def test_health_is_cached_between_scans(self):
+        client = OPAClient(health_ttl=60.0)
+        with patch.object(client._client, "get", new_callable=AsyncMock) as mock_get:
+            mock_get.return_value.status_code = 200
+            assert await client.health() is True
+            assert await client.health() is True
+            assert mock_get.await_count == 1
+
+    async def test_invalidate_health_forces_a_probe(self):
+        client = OPAClient(health_ttl=60.0)
+        with patch.object(client._client, "get", new_callable=AsyncMock) as mock_get:
+            mock_get.return_value.status_code = 200
+            await client.health()
+            client.invalidate_health()
+            await client.health()
+            assert mock_get.await_count == 2
+
+    async def test_zero_ttl_probes_every_time(self):
+        client = OPAClient(health_ttl=0.0)
+        with patch.object(client._client, "get", new_callable=AsyncMock) as mock_get:
+            mock_get.return_value.status_code = 200
+            await client.health()
+            await client.health()
+            assert mock_get.await_count == 2

@@ -3,7 +3,7 @@ import os
 from fastapi import FastAPI
 
 from rhg.api.agentic_routes import router as agentic_router
-from rhg.api.routes import router
+from rhg.api.routes import close_ace_client, router
 
 app = FastAPI(title="RHG — Release Hardening Gate", version="2.0.0")
 app.include_router(router)
@@ -25,3 +25,8 @@ async def startup():
             start_metrics_server(port)
         except RuntimeError:
             pass
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    await close_ace_client()

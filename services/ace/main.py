@@ -6,6 +6,7 @@ from fastapi import FastAPI
 
 from ace.api.agent_routes import router as agent_router
 from ace.api.compatibility import compat_router
+from ace.api.release_routes import router as release_router
 from ace.api.routes import opa, router
 from ace.api.websocket import ws_router
 
@@ -35,6 +36,7 @@ async def _poll_opa_health() -> None:
 
 app = FastAPI(title="ACE — AI Compliance Engine", version="2.0.0")
 app.include_router(router)
+app.include_router(release_router)
 app.include_router(agent_router)
 app.include_router(compat_router)
 app.include_router(ws_router)

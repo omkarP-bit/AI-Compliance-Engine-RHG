@@ -12,7 +12,6 @@ there before any decision is returned.
 
 from __future__ import annotations
 
-import os
 from typing import Annotated
 
 import httpx
@@ -22,10 +21,9 @@ from common.storage import ActivityRecord, get_storage_backend
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
 
-from rhg.api.routes import SubmitRequest, get_ace_client
+from rhg.api.routes import ACE_URL, SubmitRequest, get_ace_client
 
 router = APIRouter(prefix="/rhg", tags=["RHG"])
-ACE_URL = os.environ.get("ACE_URL", "http://localhost:8000")
 alert_router = build_alert_router()
 _storage = get_storage_backend()
 

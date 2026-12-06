@@ -613,8 +613,15 @@ The scan Lambda communicates with OPA through the configured `OPA_URL`. OPA runs
 | POST | `/ace/scan` | Scan deployment artifacts |
 | POST | `/ace/mutate` | Generate remediation patches |
 | POST | `/ace/scan-and-mutate` | Scan and generate patches |
+| POST | `/ace/evaluate-release` | Batch scan + plan patches + compatibility + rescan (used by RHG) |
 | POST | `/ace/agent` | Run the ACE agentic workflow |
+| POST | `/rhg/submit` | Execute the v2 release gate |
 | POST | `/rhg/agentic-submit` | Execute the agentic release gate |
+
+RHG's `/rhg/submit` path calls `/ace/evaluate-release` once per release (plus
+at most a few bounded retries). It no longer issues one `/ace/mutate` call per
+finding or one notification call per finding, and it reuses a pooled HTTP
+client across requests.
 
 **Deployment note:** The published AWS scan deployment and the complete v3 agentic deployment are separate deployment concerns. Verify that the hosted environment exposes the v3 routes before using `ace agent` against the cloud profile.
 

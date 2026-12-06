@@ -1,4 +1,6 @@
 import json
+import os
+import time
 from typing import Any
 
 import httpx
@@ -19,9 +21,17 @@ def _unwrap_set(data: dict) -> list:
 
 
 class OPAClient:
-    def __init__(self, opa_url: str = "http://localhost:8181"):
+    def __init__(self, opa_url: str = "http://localhost:8181", health_ttl: float | None = None):
         self.base = opa_url
         self._client = httpx.AsyncClient(timeout=10.0)
+        # Health is probed by every scan. Cache the result briefly so a burst of
+        # releases does not pay an extra OPA round trip per request while still
+        # recovering quickly when OPA comes back.
+        self._health_ttl = float(
+            health_ttl if health_ttl is not None else os.environ.get("OPA_HEALTH_TTL_SECONDS", "5")
+        )
+        self._health_cached: bool | None = None
+        self._health_checked_at = 0.0
 
     async def evaluate(self, policy_path: str, input_data: dict) -> dict[str, Any]:
         url = f"{self.base}/v1/data/{policy_path.replace('.', '/')}"
@@ -40,8 +50,24 @@ class OPAClient:
         return _unwrap_set(raw) if isinstance(raw, dict) else raw
 
     async def health(self) -> bool:
+        now = time.monotonic()
+        if self._health_cached is not None and now - self._health_checked_at < self._health_ttl:
+            return self._health_cached
+
         try:
             r = await self._client.get(f"{self.base}/health")
-            return r.status_code == 200
+            healthy = r.status_code == 200
         except (httpx.RequestError, httpx.HTTPStatusError):
-            return False
+            healthy = False
+
+        self._health_cached = healthy
+        self._health_checked_at = now
+        return healthy
+
+    def invalidate_health(self) -> None:
+        """Force the next :meth:`health` call to probe OPA again."""
+        self._health_cached = None
+        self._health_checked_at = 0.0
+
+    async def aclose(self) -> None:
+        await self._client.aclose()

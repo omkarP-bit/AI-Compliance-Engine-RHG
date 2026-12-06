@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import copy
 import os
@@ -120,27 +121,43 @@ async def scan(request: ScanRequest):
 
     track_active_scans(1)
     try:
-        all_findings = []
         api_scanner = APIFindingsScanner(min_severity=request.api_min_severity or os.getenv("API_MIN_SEVERITY", "INFO"))
-        for artifact in request.artifacts:
+        # OPA evaluations are independent per artifact. Run them concurrently
+        # (bounded) so a release with many manifests does not pay the OPA round
+        # trip once per file in series. ``gather`` preserves request order.
+        semaphore = asyncio.Semaphore(int(os.environ.get("ACE_SCAN_CONCURRENCY", "10")))
+
+        async def scan_artifact(artifact: ArtifactInput) -> list[dict]:
             raw_content = base64.b64decode(artifact.content).decode()
             parser = next((p for p in PARSERS if p.supports(artifact.name)), None)
             if not parser:
-                continue
+                return []
             normalized = parser.parse(raw_content, artifact.name)
             policy_path = POLICY_MAP.get(normalized.artifact_type, "ace/cis/kubernetes")
-            try:
-                findings = await opa.evaluate_deny(policy_path, normalized.raw)
-            except Exception:
-                findings = []
+            async with semaphore:
+                try:
+                    findings = await opa.evaluate_deny(policy_path, normalized.raw)
+                except Exception:
+                    findings = []
             for f in findings:
                 f["artifact"] = artifact.name
                 if "file" not in f:
                     f["file"] = artifact.name
-            all_findings.extend(findings)
+            result = list(findings)
             if normalized.artifact_type == "source_code":
-                regex_findings = api_scanner.scan(raw_content, artifact.name, normalized.raw.get("language", "unknown"))
-                all_findings.extend(regex_findings)
+                result.extend(
+                    api_scanner.scan(
+                        raw_content,
+                        artifact.name,
+                        normalized.raw.get("language", "unknown"),
+                    )
+                )
+            return result
+
+        per_artifact = await asyncio.gather(
+            *(scan_artifact(artifact) for artifact in request.artifacts)
+        )
+        all_findings = [finding for findings in per_artifact for finding in findings]
 
         risk = score_findings(all_findings, request.environment)
         # ``risk.score`` is higher-is-worse; the dashboard's "Compliance score"
@@ -334,4 +351,8 @@ async def notify_mutation(req: NotifyMutationRequest):
         "compatibility": event.compatibility_verdict,
     })
     results = await notifier.notify(event)
-    return {"notified": bool(results), "channels": results}
+    # ``results`` is non-empty whenever the severity threshold was met, but an
+    # empty/false channel result means nothing was actually delivered. Report
+    # delivery, not an attempted send, so ``ops_notified`` stays truthful when
+    # no Slack/email integration is configured.
+    return {"notified": any(results.values()), "channels": results}
