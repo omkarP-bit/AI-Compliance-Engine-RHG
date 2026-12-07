@@ -46,6 +46,8 @@ services:
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       OPS_EMAIL_LIST: ${OPS_EMAIL_LIST:-}
       DASHBOARD_URL: ${DASHBOARD_URL:-http://localhost:3000/d/ace-rhg-overview}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-postgres}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-ace}:${POSTGRES_PASSWORD:-ace}@database:5432/${POSTGRES_DB:-ace}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 10s
@@ -55,6 +57,8 @@ services:
       opa:
         condition: service_started
       redis:
+        condition: service_healthy
+      database:
         condition: service_healthy
 
   rhg:
@@ -77,10 +81,14 @@ services:
       DASHBOARD_URL: ${DASHBOARD_URL:-http://localhost:3000/d/ace-rhg-overview}
       SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
       SQS_ALERT_QUEUE_URL: https://sqs.ap-south-1.amazonaws.com/123/ace-alerts.fifo
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-postgres}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-ace}:${POSTGRES_PASSWORD:-ace}@database:5432/${POSTGRES_DB:-ace}
     depends_on:
       ace:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      database:
         condition: service_healthy
 
   prometheus:
@@ -114,19 +122,22 @@ services:
       - prometheus
 
   database:
-    image: postgres:15-alpine
+    image: postgres:16-alpine
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-ace}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ace}
       POSTGRES_DB: ${POSTGRES_DB:-ace}
     ports:
-      - "5430:5430"
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER:-ace}"]
-      interval: 10s
+      test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER:-ace}", "-d", "${POSTGRES_DB:-ace}"]
+      interval: 5s
       timeout: 5s
       retries: 5
 
 volumes:
+  pgdata:
   prometheus-data:
   grafana-data:
