@@ -762,6 +762,38 @@ class TestPolicyPlannerWiring:
         assert out["audit_trail"][-1]["step"] == "gate"
 
 
+@pytest.mark.asyncio
+class TestAgentTimingAndFailures:
+    async def test_graph_records_per_node_timings(self):
+        rem = StubRemediation([_plan(RUNAS_PATCH)])
+        out = await run_release_loop(
+            _graph(rem, StubVerification([PASS])), _state([FINDING_RUNAS])
+        )
+        nodes = [entry["node"] for entry in out["node_timings"]]
+        assert "analyzing" in nodes
+        assert "plan_remediation" in nodes
+        assert "verification" in nodes
+        assert all("duration_ms" in entry for entry in out["node_timings"])
+
+    async def test_agent_exception_escalates_instead_of_raising(self):
+        class ExplodingVerification:
+            name = "boom"
+
+            async def evaluate(self, *args, **kwargs):
+                raise TimeoutError("model did not respond")
+
+        out = await run_release_loop(
+            _graph(StubRemediation([_plan(RUNAS_PATCH)]), ExplodingVerification()),
+            _state([FINDING_RUNAS]),
+        )
+        assert out["escalated"] is True
+        assert out["hard_failure"] is True
+        assert any(
+            t.get("node") == "verification" and t.get("error") == "TimeoutError"
+            for t in out["node_timings"]
+        )
+        assert any(e.get("step") == "agent_escalated" for e in out["audit_trail"])
+
 class TestRecursionConfig:
     def test_limit_scales_with_findings_and_retries(self):
         assert recursion_config({"findings": [1] * 3, "max_retries": 3})["recursion_limit"] > 25

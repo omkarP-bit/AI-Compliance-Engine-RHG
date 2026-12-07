@@ -70,6 +70,7 @@ class AgentResponse(BaseModel):
     resolved_findings: list[dict]
     patched_artifacts: list[PatchedArtifactOut]
     audit_trail: list[dict]
+    node_timings: list[dict] = []
     report_url: str
 
 
@@ -161,5 +162,6 @@ async def run_agent(request: AgentRequest) -> AgentResponse:
         resolved_findings=list(out.get("resolved_findings") or []),
         patched_artifacts=patched_artifacts,
         audit_trail=list(out.get("audit_trail") or []),
+        node_timings=list(out.get("node_timings") or []),
         report_url=report_url,
     )

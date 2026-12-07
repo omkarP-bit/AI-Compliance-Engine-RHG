@@ -193,9 +193,12 @@ class TestAgentEndpoint:
             "pipeline_id", "scan_id", "decision", "risk_score", "overall_severity",
             "mutations_applied", "compatibility_verdict", "escalated", "escalation_reason",
             "findings", "blocked_findings", "resolved_findings", "patched_artifacts",
-            "audit_trail", "report_url",
+            "audit_trail", "node_timings", "report_url",
         }
-        assert expected <= set(resp.json().keys())
+        body = resp.json()
+        assert expected <= set(body.keys())
+        assert body["node_timings"]
+        assert all("node" in t and "duration_ms" in t for t in body["node_timings"])
 
     async def test_returns_503_when_opa_is_down(self, monkeypatch):
         monkeypatch.setattr("ace.api.routes.opa.health", AsyncMock(return_value=False))

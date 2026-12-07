@@ -115,6 +115,7 @@ class AgentState(TypedDict, total=False):
     audit_trail: Annotated[list, operator.add]
     resolved_findings: Annotated[list, operator.add]
     blocked_findings: Annotated[list, operator.add]
+    node_timings: Annotated[list, operator.add]
 
     # Latest patched version of every artifact touched this run, one entry per
     # artifact name. Deliberately NOT a reducer: a second finding on the same

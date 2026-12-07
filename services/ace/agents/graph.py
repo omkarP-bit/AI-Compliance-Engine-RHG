@@ -798,14 +798,34 @@ async def _with_agent_timing(node: str, fn, state: AgentState, *args):
     """Run a node, recording agent latency and never letting metrics break it."""
     started = time.perf_counter()
     try:
-        return await fn(state, *args)
-    finally:
-        try:
-            track_agent_duration(
-                _AGENT_FOR_NODE.get(node, node), time.perf_counter() - started
-            )
-        except Exception:  # noqa: BLE001 - metrics must never break the agent loop
-            pass
+        result = await fn(state, *args)
+    except Exception as exc:  # noqa: BLE001 - agent failures must not crash /ace/agent
+        duration_ms = round((time.perf_counter() - started) * 1000, 2)
+        finding = state.get("finding") or {}
+        reason = f"{node} failed: {type(exc).__name__}: {exc}"
+        update = _escalate(state, finding, reason, hard=True, state_update={"current_state": node})
+        audit = list(update.get("audit_trail") or [])
+        if audit:
+            audit[-1] = {**audit[-1], "duration_ms": duration_ms}
+            update["audit_trail"] = audit
+        update["node_timings"] = [{"node": node, "duration_ms": duration_ms, "error": type(exc).__name__}]
+        return update
+    duration_ms = round((time.perf_counter() - started) * 1000, 2)
+    try:
+        track_agent_duration(_AGENT_FOR_NODE.get(node, node), duration_ms / 1000)
+    except Exception:  # noqa: BLE001 - metrics must never break the agent loop
+        pass
+    if isinstance(result, dict):
+        result.setdefault("node_timings", [])
+        result["node_timings"] = [
+            *list(result.get("node_timings") or []),
+            {"node": node, "duration_ms": duration_ms},
+        ]
+        audit = list(result.get("audit_trail") or [])
+        if audit:
+            audit[-1] = {**audit[-1], "duration_ms": duration_ms}
+            result["audit_trail"] = audit
+    return result
 
 
 async def _emit(event_type: str, state: AgentState, payload: dict) -> None:
