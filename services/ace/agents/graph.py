@@ -21,6 +21,10 @@ Divergences from the design in DEVELOPMENT.md §12.5, all deliberate:
   which did not exist. It does now, and is called in-process.
 * **Retry routing.** Routing is driven by an explicit ``agent_next_action``
   field rather than by overloading ``current_state``.
+* **Parallel findings.** ``run_release_loop`` partitions findings into lanes by
+  artifact and runs independent lanes concurrently. Findings that touch the same
+  artifact stay in one lane, in the caller's order, because a later patch may
+  build on an earlier one.
 
 The compatibility gate is not overridable here: an ``INCOMPATIBLE`` result
 routes to escalation regardless of what the verification agent proposes.
@@ -28,6 +32,7 @@ routes to escalation regardless of what the verification agent proposes.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 from typing import Any
@@ -43,6 +48,7 @@ from ace.agents.state import (
     RemediationAction,
     S,
     Verdict,
+    env_int,
     should_block,
 )
 from ace.agents.verification_agent import VerificationAgent
@@ -188,9 +194,222 @@ def recursion_config(state: dict[str, Any], per_node: int = 2, headroom: int = 1
     return {"recursion_limit": findings * (per_node * (1 + retries) + 1) + headroom}
 
 
-async def run_release_loop(graph, state: AgentState) -> dict:
-    """Run the compiled graph with a recursion limit sized for ``state``."""
-    return await graph.ainvoke(state, config=recursion_config(state))
+async def run_release_loop(
+    graph,
+    state: AgentState,
+    *,
+    parallel: bool | None = None,
+    max_concurrency: int | None = None,
+) -> dict:
+    """Run the compiled graph with a recursion limit sized for ``state``.
+
+    Findings that reference different artifacts are independent, so they run as
+    concurrent lanes. Findings on the same artifact stay in a single lane and
+    are applied in the caller's order: a later patch may build on an earlier
+    one, and the re-scan/already-cleared check must see the prior patch.
+
+    Lane results are merged in lane order, so the audit trail is deterministic
+    even though lanes finish at different times. The merged gate is worst-case:
+    ``BLOCK`` > ``PATCHED`` > ``ALLOW``.
+    """
+    findings = list(state.get("findings") or [])
+    if parallel is None:
+        parallel = _parallel_findings_enabled()
+    lanes = partition_finding_lanes(findings)
+
+    if not parallel or len(lanes) <= 1:
+        return await graph.ainvoke(state, config=recursion_config(state))
+
+    limit = env_int("ACE_MAX_PARALLEL_FINDINGS", 4) if max_concurrency is None else max_concurrency
+    semaphore = asyncio.Semaphore(max(1, int(limit)))
+
+    async def run_lane(lane: list[dict]) -> dict:
+        async with semaphore:
+            lane_state = _lane_state(state, lane)
+            return await graph.ainvoke(lane_state, config=recursion_config(lane_state))
+
+    results = await asyncio.gather(*(run_lane(lane) for lane in lanes))
+    return merge_lane_results(state, results)
+
+
+def partition_finding_lanes(findings: list[dict]) -> list[list[dict]]:
+    """Group findings by artifact, preserving first-seen artifact order.
+
+    Two findings on the same artifact must be processed in order; findings on
+    different artifacts have no shared state and can run in parallel. Findings
+    without an artifact reference share a lane so they keep their relative
+    order (they escalate, but the audit trail should still be stable).
+    """
+    lanes: dict[str, list[dict]] = {}
+    for finding in findings:
+        key = str(finding.get("artifact") or "")
+        lanes.setdefault(key, []).append(finding)
+    return list(lanes.values())
+
+
+def _parallel_findings_enabled() -> bool:
+    raw = os.environ.get("ACE_PARALLEL_FINDINGS", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _lane_state(state: AgentState, findings: list[dict]) -> AgentState:
+    """A lane-local copy of the state with per-run accumulators reset.
+
+    ``artifacts`` and ``backend_scan`` are shared read-only inputs. Everything a
+    single finding cycle mutates is reset so lanes cannot bleed into each other.
+    """
+    lane = dict(state)
+    lane.update(
+        {
+            "findings": list(findings),
+            "pending": list(findings),
+            "finding": findings[0] if findings else {},
+            "context_summary": {},
+            "remediation_plan": {},
+            "patches_applied": [],
+            "compatibility_result": "SKIPPED",
+            "compatibility_mismatches": [],
+            "verification_result": "PENDING",
+            "verification_diagnosis": "",
+            "agent_next_action": "",
+            "retry_count": 0,
+            "escalated": False,
+            "finding_escalated": False,
+            "hard_failure": False,
+            "escalation_reason": "",
+            "last_rescan_findings": [],
+            "audit_trail": [],
+            "resolved_findings": [],
+            "blocked_findings": [],
+            "node_timings": [],
+            "patched_artifacts": [],
+            "decision": GateDecision.PENDING,
+        }
+    )
+    return lane
+
+
+#: Worst-case ordering for merging lane outcomes.
+_LANE_DECISION_RANK = {
+    GateDecision.BLOCK: 3,
+    GateDecision.PATCHED: 2,
+    GateDecision.ALLOW: 1,
+    GateDecision.PENDING: 0,
+}
+_LANE_COMPAT_RANK = {"INCOMPATIBLE": 3, "NEEDS_REVIEW": 2, "COMPATIBLE": 1, "SKIPPED": 0}
+_LANE_VERIFICATION_RANK = {
+    Verdict.INCOMPATIBLE: 3,
+    Verdict.FAIL: 2,
+    Verdict.PASS: 1,
+    "PENDING": 0,
+}
+
+
+def merge_lane_results(base_state: AgentState, results: list[dict]) -> dict:
+    """Combine independent lane results into one deterministic run result."""
+    merged = dict(base_state)
+    audit: list[dict] = []
+    resolved: list[dict] = []
+    blocked: list[dict] = []
+    timings: list[dict] = []
+    patches_applied: list[dict] = []
+    last_rescan: list[dict] = []
+    patched: list[dict] = []
+    patched_index: dict[str, int] = {}
+
+    decision = GateDecision.ALLOW
+    compatibility = "SKIPPED"
+    verification = "PENDING"
+    escalated = False
+    hard_failure = False
+    escalation_reason = ""
+    hard_reason = ""
+    retry_count = 0
+
+    for lane_index, out in enumerate(results):
+        if not out:
+            continue
+        audit.extend(out.get("audit_trail") or [])
+        resolved.extend(out.get("resolved_findings") or [])
+        blocked.extend(out.get("blocked_findings") or [])
+        for entry in out.get("node_timings") or []:
+            timings.append({**entry, "lane": lane_index})
+        for artifact in out.get("patched_artifacts") or []:
+            name = artifact.get("name", "")
+            if name in patched_index:
+                patched[patched_index[name]] = artifact
+            else:
+                patched_index[name] = len(patched)
+                patched.append(artifact)
+        # ``patches_applied`` on a lane only holds its *last* finding's patches.
+        # Take the real total from the audit trail so the merged gate count is
+        # accurate for every mutation the run performed.
+        for entry in out.get("audit_trail") or []:
+            if entry.get("step") == "mutation_applied":
+                patches_applied.extend(entry.get("patches") or [])
+        last_rescan.extend(out.get("last_rescan_findings") or [])
+
+        lane_decision = out.get("decision") or GateDecision.PENDING
+        if _LANE_DECISION_RANK.get(lane_decision, 0) > _LANE_DECISION_RANK[decision]:
+            decision = lane_decision
+
+        lane_compat = out.get("compatibility_result") or "SKIPPED"
+        if _LANE_COMPAT_RANK.get(lane_compat, 0) > _LANE_COMPAT_RANK.get(compatibility, 0):
+            compatibility = lane_compat
+
+        lane_verification = out.get("verification_result") or "PENDING"
+        if _LANE_VERIFICATION_RANK.get(lane_verification, 0) > _LANE_VERIFICATION_RANK.get(
+            verification, 0
+        ):
+            verification = lane_verification
+
+        escalated = escalated or bool(out.get("escalated"))
+        hard_failure = hard_failure or bool(out.get("hard_failure"))
+        retry_count = max(retry_count, int(out.get("retry_count") or 0))
+        reason = out.get("escalation_reason") or ""
+        if out.get("hard_failure") and reason and not hard_reason:
+            hard_reason = reason
+        if reason and not escalation_reason:
+            escalation_reason = reason
+
+    # A hard failure is the most useful reason to surface; otherwise keep the
+    # first escalated lane's reason (lane order, so deterministic).
+    if hard_reason:
+        escalation_reason = hard_reason
+
+    merged.update(
+        {
+            "current_state": S.GATE,
+            "pending": [],
+            "decision": decision,
+            "compatibility_result": compatibility,
+            "verification_result": verification,
+            "escalated": escalated,
+            "hard_failure": hard_failure,
+            "escalation_reason": escalation_reason,
+            "retry_count": retry_count,
+            "patches_applied": patches_applied,
+            "patched_artifacts": patched,
+            "last_rescan_findings": last_rescan,
+            "audit_trail": [
+                *audit,
+                {
+                    "step": "gate",
+                    "state": S.GATE,
+                    "decision": decision,
+                    "mutations_applied": len(patches_applied),
+                    "blocked": len(blocked),
+                    "escalated": escalated,
+                    "hard_failure": hard_failure,
+                    "lanes": len(results),
+                },
+            ],
+            "resolved_findings": resolved,
+            "blocked_findings": blocked,
+            "node_timings": timings,
+        }
+    )
+    return merged
 
 
 # ---------------------------------------------------------------------------

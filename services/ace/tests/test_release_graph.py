@@ -6,6 +6,7 @@ compatibility checker all run for real. OPA is stubbed at the transport
 boundary only.
 """
 
+import asyncio
 import base64
 import json
 from unittest.mock import AsyncMock
@@ -13,7 +14,13 @@ from unittest.mock import AsyncMock
 import pytest
 import yaml
 
-from ace.agents.graph import build_release_graph, recursion_config, run_release_loop
+from ace.agents.graph import (
+    build_release_graph,
+    merge_lane_results,
+    partition_finding_lanes,
+    recursion_config,
+    run_release_loop,
+)
 from ace.agents.policy_planner import PolicyRemediationPlanner
 from ace.agents.state import GateDecision, NextAction, Verdict, initial_state
 from ace.engine.artifact_codec import decode_content
@@ -107,6 +114,34 @@ def _artifacts(content=DEPLOY_YAML):
     return [{"type": "kubernetes", "name": "deploy.yaml", "content": _b64(content)}]
 
 
+def _deploy_artifact(name: str, privileged: bool = True) -> dict:
+    content = f"""
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {name.split('.')[0]}
+spec:
+  template:
+    spec:
+      containers:
+        - name: api
+          image: api:1.0
+          securityContext:
+            privileged: {str(privileged).lower()}
+"""
+    return {"type": "kubernetes", "name": name, "content": _b64(content)}
+
+
+def _finding(rule_id: str, artifact: str, severity: str = "HIGH") -> dict:
+    return {
+        "rule_id": rule_id,
+        "severity": severity,
+        "message": f"finding {rule_id}",
+        "artifact": artifact,
+        "patchable": True,
+    }
+
+
 def _patched(out, index=0):
     return decode_content(out["patched_artifacts"][index]["content"])
 
@@ -135,17 +170,44 @@ class StubContext:
         }
 
 
+class TrackingContext:
+    """Records overlap and order so concurrency can be asserted directly."""
+
+    name = "tracking-context"
+
+    def __init__(self, delay: float = 0.05):
+        self.delay = delay
+        self.active = 0
+        self.peak = 0
+        self.order: list[str] = []
+
+    async def analyze(self, state, finding):
+        self.order.append(finding.get("rule_id"))
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        await asyncio.sleep(self.delay)
+        self.active -= 1
+        return {"why_violation_matters": finding.get("message", "")}
+
+
 class StubRemediation:
-    """Yields canned plans in order, repeating the last one forever."""
+    """Yields canned plans in order, repeating the last one forever.
+
+    ``by_rule`` returns a plan based on the finding instead of call order, which
+    is required when independent findings run concurrently.
+    """
 
     name = "stub-remediation"
 
-    def __init__(self, plans):
+    def __init__(self, plans, by_rule=None):
         self.plans = list(plans)
+        self.by_rule = dict(by_rule or {})
         self.calls = []
 
     async def plan(self, finding, context, backend_scan, retry_count=0, artifact=None):
         self.calls.append({"rule_id": finding.get("rule_id"), "retry_count": retry_count})
+        if self.by_rule:
+            return dict(self.by_rule[finding.get("rule_id")])
         return dict(self.plans[min(len(self.calls) - 1, len(self.plans) - 1)])
 
 
@@ -374,13 +436,21 @@ class TestReleaseGraphEscalation:
 
     async def test_medium_missing_artifact_continues_to_the_remaining_findings(self):
         missing = {**FINDING_RUNAS, "artifact": "nope.yaml"}
-        rem = StubRemediation([_plan(RUNAS_PATCH), _plan(PRIVILEGED_PATCH)])
+        rem = StubRemediation(
+            [],
+            by_rule={
+                "CIS-K8S-5.2.8": _plan(RUNAS_PATCH),
+                "CIS-K8S-5.2.1": _plan(PRIVILEGED_PATCH),
+            },
+        )
         out = await run_release_loop(
             _graph(rem, StubVerification([PASS])),
             _state([missing, FINDING_PRIVILEGED]),
         )
 
-        assert [c["rule_id"] for c in rem.calls] == ["CIS-K8S-5.2.8", "CIS-K8S-5.2.1"]
+        # Independent artifacts may run concurrently, so only membership is
+        # guaranteed; both findings must still be planned.
+        assert sorted(c["rule_id"] for c in rem.calls) == ["CIS-K8S-5.2.1", "CIS-K8S-5.2.8"]
         assert out["decision"] == GateDecision.PATCHED
         assert out["blocked_findings"] == []
 
@@ -760,6 +830,151 @@ class TestPolicyPlannerWiring:
         assert out["decision"] == GateDecision.ALLOW
         assert out["patches_applied"] == []
         assert out["audit_trail"][-1]["step"] == "gate"
+
+
+@pytest.mark.asyncio
+class TestParallelFindingLanes:
+    async def test_independent_artifacts_run_concurrently(self):
+        probe = TrackingContext()
+        graph = build_release_graph(
+            agents={
+                "reasoning": probe,
+                "plan_remediation": StubRemediation([_plan(PRIVILEGED_PATCH)]),
+                "verification": StubVerification([PASS]),
+            },
+            opa_client=_opa(),
+        )
+        state = _state(
+            [_finding("R-A", "a.yaml"), _finding("R-B", "b.yaml")],
+            artifacts=[_deploy_artifact("a.yaml"), _deploy_artifact("b.yaml")],
+        )
+
+        out = await run_release_loop(graph, state)
+
+        assert probe.peak == 2
+        assert out["decision"] == GateDecision.PATCHED
+        assert {a["name"] for a in out["patched_artifacts"]} == {"a.yaml", "b.yaml"}
+        assert len(out["resolved_findings"]) == 2
+        # Timings are tagged with the lane that produced them so a client can
+        # still attribute latency in a multi-artifact run.
+        assert {t.get("lane") for t in out["node_timings"]} == {0, 1}
+
+    async def test_same_artifact_findings_stay_ordered(self):
+        probe = TrackingContext(delay=0)
+        graph = build_release_graph(
+            agents={
+                "reasoning": probe,
+                "plan_remediation": StubRemediation(
+                    [_plan(PRIVILEGED_PATCH), _plan(RUNAS_PATCH)]
+                ),
+                "verification": StubVerification([PASS]),
+            },
+            opa_client=_opa(),
+        )
+
+        out = await run_release_loop(
+            graph, _state([FINDING_PRIVILEGED, FINDING_RUNAS])
+        )
+
+        assert probe.order == ["CIS-K8S-5.2.1", "CIS-K8S-5.2.8"]
+        security = yaml.safe_load(_patched(out))["spec"]["containers"][0]["securityContext"]
+        assert security["privileged"] is False
+        assert security["runAsNonRoot"] is True
+        assert len(out["patched_artifacts"]) == 1
+
+    async def test_merged_decision_is_the_worst_lane(self):
+        graph = build_release_graph(
+            agents={
+                "reasoning": StubContext(),
+                "plan_remediation": StubRemediation(
+                    [],
+                    by_rule={
+                        "R-BLOCK": _plan(PRIVILEGED_PATCH, confidence=0.4),
+                        "R-PATCH": _plan(PRIVILEGED_PATCH),
+                    },
+                ),
+                "verification": StubVerification([PASS]),
+            },
+            opa_client=_opa(),
+        )
+        state = _state(
+            [_finding("R-BLOCK", "a.yaml"), _finding("R-PATCH", "b.yaml")],
+            artifacts=[_deploy_artifact("a.yaml"), _deploy_artifact("b.yaml")],
+        )
+
+        out = await run_release_loop(graph, state)
+
+        assert out["decision"] == GateDecision.BLOCK
+        assert out["hard_failure"] is False
+        assert [f["rule_id"] for f in out["blocked_findings"]] == ["R-BLOCK"]
+        assert [f["rule_id"] for f in out["resolved_findings"]] == ["R-PATCH"]
+        assert {a["name"] for a in out["patched_artifacts"]} == {"b.yaml"}
+        assert out["escalated"] is True
+        assert out["audit_trail"][-1]["step"] == "gate"
+        assert out["audit_trail"][-1]["lanes"] == 2
+        # The consolidated gate counts every mutation, not just the last
+        # finding's patches in each lane.
+        assert out["audit_trail"][-1]["mutations_applied"] == 1
+        assert len(out["patches_applied"]) == 1
+
+    async def test_parallelism_can_be_disabled(self):
+        probe = TrackingContext(delay=0.02)
+        graph = build_release_graph(
+            agents={
+                "reasoning": probe,
+                "plan_remediation": StubRemediation([_plan(PRIVILEGED_PATCH)]),
+                "verification": StubVerification([PASS]),
+            },
+            opa_client=_opa(),
+        )
+        state = _state(
+            [_finding("R-A", "a.yaml"), _finding("R-B", "b.yaml")],
+            artifacts=[_deploy_artifact("a.yaml"), _deploy_artifact("b.yaml")],
+        )
+
+        out = await run_release_loop(graph, state, parallel=False)
+
+        assert probe.peak == 1
+        assert out["decision"] == GateDecision.PATCHED
+        # The serial path does not tag timings with a lane.
+        assert all("lane" not in t for t in out["node_timings"])
+
+
+class TestFindingLanePartition:
+    def test_partition_groups_by_artifact_in_first_seen_order(self):
+        findings = [
+            _finding("A1", "a.yaml"),
+            _finding("B1", "b.yaml"),
+            _finding("A2", "a.yaml"),
+            {**_finding("X1", ""), "artifact": None},
+        ]
+        lanes = partition_finding_lanes(findings)
+        assert [[f["rule_id"] for f in lane] for lane in lanes] == [
+            ["A1", "A2"],
+            ["B1"],
+            ["X1"],
+        ]
+
+
+class TestLaneMerge:
+    def test_dedupes_patched_artifacts_by_name(self):
+        merged = merge_lane_results(
+            _state([FINDING_PRIVILEGED]),
+            [
+                {
+                    "decision": GateDecision.PATCHED,
+                    "patched_artifacts": [{"name": "a.yaml", "content": "one"}],
+                    "audit_trail": [],
+                },
+                {
+                    "decision": GateDecision.PATCHED,
+                    "patched_artifacts": [{"name": "a.yaml", "content": "two"}],
+                    "audit_trail": [],
+                },
+            ],
+        )
+        assert [a["content"] for a in merged["patched_artifacts"]] == ["two"]
+        assert merged["decision"] == GateDecision.PATCHED
 
 
 @pytest.mark.asyncio
