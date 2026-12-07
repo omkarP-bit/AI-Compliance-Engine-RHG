@@ -23,12 +23,13 @@ from ace_compliance.helpers import (
     SEVERITY_CHOICES,
     SEVERITY_ORDER,
     collect_artifacts,
-    collect_backend,
-    collect_source_artifacts,
-    discover_infra_paths,
     infer_type,
     pick,
-    resolve_backend_roots,
+)
+from ace_compliance.scan_core import (
+    NoArtifactsError,
+    build_payload,
+    prepare_targets,
 )
 
 ARTIFACT_TYPES = ["kubernetes", "terraform", "dockerfile", "helm", "docker_compose", "github_actions"]
@@ -349,51 +350,25 @@ def submit(ctx, paths, env, output, fail_on, api_fail_on, api_min_severity, repo
     timeout = _timeout(ctx, timeout, default=60.0)
     rhg_url = _resolve_rhg(ctx, profile, rhg_url)
     
-    backend_paths = list(backend_path)
-    scan_paths = list(paths)
+    try:
+        plan = prepare_targets(
+            paths,
+            backend_path,
+            scan_all=scan_all,
+            infra=infra,
+            scan_backend=scan_backend,
+        )
+    except NoArtifactsError as exc:
+        click.echo(str(exc), err=True)
+        raise SystemExit(1) from exc
 
-    if scan_all and not scan_paths:
-        scan_paths = ["."]
-    if infra and not scan_paths:
-        scan_paths = discover_infra_paths()
-        if not scan_paths:
-            click.echo(
-                "No infra artifacts found (k8s, infra, manifests, terraform, helm, "
-                "charts, or root Dockerfile/compose/YAML files).",
-                err=True,
-            )
-            raise SystemExit(1)
-
-    backend_only = scan_backend and not infra and not scan_all
-    if scan_backend:
-        for p in resolve_backend_roots(list(backend_path), list(paths)):
-            if p not in backend_paths:
-                backend_paths.append(p)
-        if backend_only:
-            scan_paths = []
-
-    if not scan_paths:
-        scan_paths = [] if backend_only else (".",)
-
-    artifacts = collect_artifacts(scan_paths)
-    if backend_paths:
-        artifacts.extend(collect_source_artifacts(backend_paths))
-    if not artifacts:
-        click.echo("No supported artifacts found.", err=True)
-        raise SystemExit(1)
-
-    payload = {
-        "pipeline_id": "cli-submit",
-        "repo": repo,
-        "branch": branch,
-        "environment": env,
-        "artifacts": artifacts,
-        "backend_source": collect_backend(backend_paths),
-    }
-    if api_min_severity:
-        payload["api_min_severity"] = api_min_severity
-    elif api_fail_on:
-        payload["api_min_severity"] = api_fail_on
+    payload = build_payload(
+        plan,
+        env,
+        pipeline_id="cli-submit",
+        api_min_severity=api_min_severity or api_fail_on,
+    )
+    payload.update({"repo": repo, "branch": branch})
 
     if hasattr(ctx.obj, 'verbose'):
         verbose = ctx.obj.verbose

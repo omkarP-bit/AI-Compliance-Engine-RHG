@@ -55,12 +55,36 @@ def prepare_targets(
         if backend_only:
             scan_paths = []
 
+    # --all means "everything supported under the target": infra artifacts plus
+    # source code. This matters in source-only dirs (e.g. a Java module) where
+    # infra discovery alone would find nothing.
+    if scan_all:
+        for path in (scan_paths or ["."]):
+            if path not in backend_paths:
+                backend_paths.append(path)
+
     if not scan_paths:
         scan_paths = [] if backend_only else ["."]
 
     artifacts = collect_artifacts(scan_paths)
     if backend_paths:
         artifacts.extend(collect_source_artifacts(backend_paths))
+
+    # Deduplicate by (type, name, content) so overlapping roots don't double-scan.
+    seen: set[tuple[str, str, str]] = set()
+    deduped: list[dict] = []
+    for artifact in artifacts:
+        key = (
+            str(artifact.get("type", "")),
+            str(artifact.get("name", "")),
+            str(artifact.get("content", "")),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(artifact)
+    artifacts = deduped
+
     if not artifacts:
         raise NoArtifactsError("No supported artifacts found.")
 

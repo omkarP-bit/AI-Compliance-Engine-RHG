@@ -7,7 +7,6 @@ from pathlib import Path
 
 SEVERITY_ORDER = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
 SEVERITY_CHOICES = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
-SEVERITY_ORDER = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
 PROFILE_CHOICES = ["local", "cloud", "auto"]
 
 LANGUAGE_BY_SUFFIX = {
@@ -22,7 +21,32 @@ LANGUAGE_BY_SUFFIX = {
     ".rs": "rust",
     ".php": "php",
 }
-_IGNORE_DIRS = {".git", "node_modules", "__pycache__", "dist", "build", ".venv", "venv", ".next", "target", "coverage"}
+_IGNORE_DIRS = {
+    ".git",
+    "node_modules",
+    "__pycache__",
+    "dist",
+    "build",
+    ".venv",
+    "venv",
+    ".next",
+    "target",
+    "coverage",
+}
+
+# Build/package markers that identify a source module root in polyglot repos.
+_MODULE_MARKERS = {
+    "build.gradle",
+    "build.gradle.kts",
+    "pom.xml",
+    "package.json",
+    "pyproject.toml",
+    "setup.py",
+    "go.mod",
+    "Cargo.toml",
+    "composer.json",
+    "Gemfile",
+}
 
 INFRA_DIRS = ["k8s", "infra", "manifests", "terraform", "helm", "charts"]
 BACKEND_DIRS = [
@@ -49,35 +73,80 @@ def discover_infra_paths() -> list[str]:
     Dockerfiles. Application source is deliberately excluded so ``--infra``
     never reports source-code findings.
     """
-    found = [d for d in INFRA_DIRS if Path(d).exists()]
-    if found:
-        return found
+    found: list[str] = [d for d in INFRA_DIRS if Path(d).exists()]
     cwd = Path(".")
+
+    # Root-level infra files live alongside (not instead of) known dirs. A
+    # Gradle/monorepo can have ``charts/`` *and* root Dockerfiles / compose files.
     for pattern in ("*.yml", "*.yaml", "*.tf", "Dockerfile*", "docker-compose*", "compose*"):
         for f in sorted(cwd.glob(pattern)):
             if f.is_file() and str(f) not in found:
                 found.append(str(f))
+
+    # Common workflow locations are infra-shaped but not "root *.yml" in the same
+    # way Helm charts are; include the directory when it exists.
+    for extra in (".github/workflows", ".github/actions", "deploy", "docker"):
+        p = cwd / extra
+        if p.exists() and str(p) not in found:
+            found.append(str(p))
+
     return found
+
+
+def _looks_like_module_root(path: Path) -> bool:
+    """True when ``path`` is a plausible source module (build marker + source)."""
+    if not path.is_dir() or path.name in _IGNORE_DIRS or path.name.startswith("."):
+        return False
+    has_marker = any((path / marker).exists() for marker in _MODULE_MARKERS)
+    if not has_marker:
+        return False
+    # Require at least one supported source file somewhere under the module so we
+    # don't pick up marker-only or generated-only directories.
+    for f in path.rglob("*"):
+        if not f.is_file():
+            continue
+        if any(part in _IGNORE_DIRS for part in f.parts):
+            continue
+        if f.suffix in LANGUAGE_BY_SUFFIX:
+            return True
+    return False
+
+
+def discover_backend_roots() -> list[str]:
+    """Source roots for ``--backend`` when the user did not name any.
+
+    Prefers explicit backend-shaped directory names. For arbitrary polyglot
+    layouts (e.g. Gradle multi-module repos) it falls back to module roots that
+    carry a build marker and contain supported source files. As a last resort it
+    scans the current directory when it directly contains source files.
+    """
+    roots = [d for d in BACKEND_DIRS if Path(d).exists()]
+    if roots:
+        return roots
+
+    cwd = Path(".")
+    module_roots = sorted(
+        str(p) for p in cwd.iterdir() if _looks_like_module_root(p)
+    )
+    if module_roots:
+        return module_roots
+
+    if any(f.is_file() and f.suffix in LANGUAGE_BY_SUFFIX for f in cwd.iterdir()):
+        return ["."]
+    return []
 
 
 def resolve_backend_roots(explicit: list[str], positional: list[str]) -> list[str]:
     """Source roots to scan for ``--backend``.
 
     Explicit ``--backend-path`` values win, then positional paths (treated as
-    source roots, not artifacts), then discovered ``BACKEND_DIRS``, and finally
-    the current directory when it directly contains source files.
+    source roots, not artifacts), then discovered backend/module roots.
     """
     if explicit:
         return list(explicit)
     if positional:
         return list(positional)
-    roots = [d for d in BACKEND_DIRS if Path(d).exists()]
-    if roots:
-        return roots
-    cwd = Path(".")
-    if any(f.is_file() and f.suffix in LANGUAGE_BY_SUFFIX for f in cwd.iterdir()):
-        return ["."]
-    return []
+    return discover_backend_roots()
 
 
 class GlobalOptions:
