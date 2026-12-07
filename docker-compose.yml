@@ -113,6 +113,20 @@ services:
     depends_on:
       - prometheus
 
+  database:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ace}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ace}
+      POSTGRES_DB: ${POSTGRES_DB:-ace}
+    ports:
+      - "5430:5430"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER:-ace}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
 volumes:
   prometheus-data:
   grafana-data:
